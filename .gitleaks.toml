@@ -1,0 +1,26 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Illustrative documentation values and synthetic test fixtures; none are real credentials."
+regexTarget = "match"
+regexes = [
+  '''demo-api-key-not-real''',
+  '''demo-api-secret-not-real''',
+  '''demo-db-password-not-real''',
+  '''demo-not-a-real-secret''',
+  '''s3cret-fixture-value''',
+  '''postgres://user:demo-not-a-real-password@host/db''',
+  '''postgres://u:p@h/db''',
+]
+
+[[allowlists]]
+description = "Local build artifacts, VCS metadata and tool caches; never committed."
+paths = [
+  '''(^|/)\.git/''',
+  '''(^|/)target/''',
+  '''(^|/)mutants\.out(\.old)?/''',
+  '''(^|/)\.codegraph/''',
+  '''(^|/)\.rumdl_cache/''',
+  '''(^|/)\.freebuff/''',
+]
