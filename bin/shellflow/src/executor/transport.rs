@@ -45,9 +45,9 @@ mod fallback {
     pub(crate) enum StepClass {
         /// A remote block (`@remote`).
         Remote,
-        /// A service lifecycle step (`@service`).
+        /// A service lifecycle step (`@unit`).
         Service,
-        /// A readiness wait (`@wait_active`) or reload.
+        /// A readiness wait (`@unit` with `--wait-active`) or reload.
         Wait,
         /// Reload of a unit.
         Reload,

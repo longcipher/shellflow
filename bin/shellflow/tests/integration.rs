@@ -300,7 +300,10 @@ fn a_runtime_exported_secret_is_masked_in_later_output() -> TestResult<()> {
     let out = sb.run(&script, &["--log-file", log_path.to_str().expect("utf8")])?;
     assert_eq!(status_code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(!stdout.contains("demo-not-a-real-password"), "runtime-exported secret leaked: {stdout}");
+    assert!(
+        !stdout.contains("demo-not-a-real-password"),
+        "runtime-exported secret leaked: {stdout}"
+    );
     assert!(stdout.contains("***"), "mask not applied: {stdout}");
     let log = std::fs::read_to_string(&log_path).unwrap_or_default();
     assert!(
@@ -329,7 +332,10 @@ fn a_runtime_export_is_masked_whatever_its_name_and_public_opts_out() -> TestRes
     let out = sb.run(&script, &[])?;
     assert_eq!(status_code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(!stdout.contains("demo-not-a-real-password"), "a non-secret-looking name leaked: {stdout}");
+    assert!(
+        !stdout.contains("demo-not-a-real-password"),
+        "a non-secret-looking name leaked: {stdout}"
+    );
     assert!(stdout.contains("***"), "mask not applied: {stdout}");
     assert!(stdout.contains("v9.9.9"), "`--public` must stay readable: {stdout}");
     Ok(())
@@ -1090,7 +1096,8 @@ fn keys_and_secret_round_trip() -> TestResult<()> {
     assert!(pubkey.starts_with("age1"), "unexpected public key: {pubkey}");
 
     let plain = sb.dir.join("plain.env");
-    fs::write(&plain, "DB_PASSWORD=demo-not-a-real-password\nRUST_LOG=info\n").map_err(|e| e.to_string())?;
+    fs::write(&plain, "DB_PASSWORD=demo-not-a-real-password\nRUST_LOG=info\n")
+        .map_err(|e| e.to_string())?;
     let age = sb.dir.join("plain.env.age");
     let out = sb.run_args(&[
         "secret",
@@ -1138,7 +1145,8 @@ fn creds_store_dir_prints_load_credential_lines() -> TestResult<()> {
     let pubkey = String::from_utf8_lossy(&out.stdout).trim().to_string();
 
     let plain = sb.dir.join("plain.env");
-    fs::write(&plain, "DB_PASSWORD=demo-not-a-real-password\nRUST_LOG=info\n").map_err(|e| e.to_string())?;
+    fs::write(&plain, "DB_PASSWORD=demo-not-a-real-password\nRUST_LOG=info\n")
+        .map_err(|e| e.to_string())?;
     let age = sb.dir.join("plain.env.age");
     let out = sb.run_args(&[
         "secret",
@@ -2368,12 +2376,12 @@ fn the_scp_fallback_keeps_the_requested_file_name() -> TestResult<()> {
 
 #[test]
 fn a_wait_active_step_leaves_no_orphan_on_interrupt() -> TestResult<()> {
-    // The `@wait_active` poll is the only child that used to be spawned
+    // The `@unit` with `--wait-active` poll is the only child that used to be spawned
     // outside the process-group machinery.
     let sb = Sandbox::new("wait-orphan")?;
     let script = sb.script(
         "# @server hang1 hang@h1\n\
-         # @wait_active myapp.service @hang1\n",
+         # @unit myapp.service @hang1 --wait-active\n",
     )?;
     let mut child = Command::new(env!("CARGO_BIN_EXE_shellflow"))
         .arg(&script)
@@ -2415,8 +2423,8 @@ fn wait_active_succeeds_when_the_unit_is_active() -> TestResult<()> {
     // The poll's verdict is the child's exit status: `systemctl is-active`
     // exits 0 only for an active unit.
     let sb = Sandbox::new("wait-active")?;
-    let script =
-        sb.script("# @server running1 running@h1\n# @wait_active myapp.service @running1\n")?;
+    let script = sb
+        .script("# @server running1 running@h1\n# @unit myapp.service @running1 --wait-active\n")?;
     let out = sb.run(&script, &[])?;
     assert_eq!(status_code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
     Ok(())
@@ -2429,7 +2437,7 @@ fn wait_active_fails_when_the_unit_stays_inactive() -> TestResult<()> {
     let sb = Sandbox::new("wait-inactive")?;
     let script = sb.script(
         "# @server stopped1 stopped@h1\n\
-         # @wait_active myapp.service @stopped1 --timeout 2\n",
+         # @unit myapp.service @stopped1 --wait-active --timeout 2\n",
     )?;
     let out = sb.run(&script, &[])?;
     assert_eq!(status_code(&out), 4, "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -2595,6 +2603,47 @@ fn log_file_is_run_only() -> TestResult<()> {
 }
 
 #[test]
+fn example_playbooks_check() -> TestResult<()> {
+    let cases = [
+        ("env-app", include_str!("../../../examples/env-app/deploy.sh")),
+        ("secret-app", include_str!("../../../examples/secret-app/deploy.sh")),
+        ("playbook", include_str!("../../../playbooks/deploy.sh")),
+    ];
+    for (name, content) in cases {
+        let sb = Sandbox::new(&format!("example-{name}"))?;
+        let script = sb.script(&content.replace("api", "ok1").replace("web1", "ok2"))?;
+        let out = sb.run(&script, &["--check"])?;
+        assert_eq!(
+            status_code(&out),
+            0,
+            "{name} example failed --check: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn all_dsl_example_checks() -> TestResult<()> {
+    let sb = Sandbox::new("all-dsl")?;
+    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("examples")
+        .join("all-dsl.sh");
+    let content = fs::read_to_string(example).map_err(|e| e.to_string())?;
+    let script = sb.script(&content.replace("api", "ok1").replace("db", "ok2"))?;
+    let out = sb.run(&script, &["--check"])?;
+    assert_eq!(
+        status_code(&out),
+        0,
+        "all-dsl example failed --check: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+#[test]
 fn target_side_directives_execute_end_to_end() -> TestResult<()> {
     // These directives used to be covered only by `contains()` unit tests on
     // their command builders: a typo in the dispatch (or in the payload) was
@@ -2603,7 +2652,7 @@ fn target_side_directives_execute_end_to_end() -> TestResult<()> {
     let cases: &[(&str, &str, &str)] = &[
         (
             "service",
-            "# @server ok1 ok@h1\n# @service dufs.service @ok1 --enable --restart --wait --verify\n",
+            "# @server ok1 ok@h1\n# @unit dufs.service @ok1 --enable --restart --wait --verify\n",
             "/usr/local/bin/shellflow host service",
         ),
         (
@@ -2611,35 +2660,52 @@ fn target_side_directives_execute_end_to_end() -> TestResult<()> {
             "# @server ok1 ok@h1\n# @install /tmp/a -> /etc/b @ok1 --mode 0644 --owner root:root\n",
             "host install",
         ),
-        ("backup", "# @server ok1 ok@h1\n# @backup /etc/a @ok1 --keep 5\n", "host backup"),
+        ("backup", "# @server ok1 ok@h1\n# @recipe backup /etc/a @ok1 --keep 5\n", "host backup"),
         (
             "credstore",
-            "# @server ok1 ok@h1\n# @credstore dufs @ok1 --require TOKEN\n",
+            "# @server ok1 ok@h1\n# @recipe credstore dufs @ok1 --require TOKEN\n",
             "host credstore",
         ),
-        ("unit_inventory", "# @server ok1 ok@h1\n# @unit_inventory @ok1\n", "host inventory"),
-        ("reload", "# @server ok1 ok@h1\n# @reload dufs @ok1 --wait\n", "systemctl"),
+        ("reload", "# @server ok1 ok@h1\n# @unit dufs @ok1 --reload --wait\n", "systemctl"),
+        (
+            "assert",
+            "# @server ok1 ok@h1\n\
+             # @assert dufs active @ok1\n\
+             # @assert health http://127.0.0.1:8080/health @ok1\n\
+             # @assert port 8080 @ok1\n\
+             # @assert port-free 8081 @ok1\n\
+             # @assert enabled dufs enabled @ok1\n\
+             # @assert rendered /run/demo/config.toml @ok1\n\
+             # @assert no-leak dufs @ok1\n\
+             # @assert digest /run/demo/config.toml --sha256 0000000000000000000000000000000000000000000000000000000000000000 @ok1\n\
+             # @assert credstore dufs @ok1\n",
+            "systemctl is-active",
+        ),
         (
             "release",
             "# @server ok1 ok@h1\n\
-             # @release owner/repo @ok1 --installed-cmd /usr/bin/x --asset 'x-{version}' --to /tmp\n",
+             # @recipe release owner/repo @ok1 --installed-cmd /usr/bin/x --asset 'x-{version}' --to /tmp\n",
             "SF_REPO='owner/repo'",
         ),
         (
             "build",
             "# @server ok1 ok@h1\n\
-             # @build https://example.com/x.git @ok1 --ref main --allow-branch --build 'make' --artifacts x --install-dirs /usr/local/bin\n",
+             # @recipe build https://example.com/x.git @ok1 --ref main --allow-branch --build 'make' --artifacts x --install-dirs /usr/local/bin\n",
             "SF_REF='main'",
         ),
-        ("toolchain", "# @server ok1 ok@h1\n# @toolchain rustup,cargo @ok1\n", "step_rustup"),
-        ("image", "# @server ok1 ok@h1\n# @image searxng:latest @ok1 --prune\n", "podman"),
+        (
+            "toolchain",
+            "# @server ok1 ok@h1\n# @recipe toolchain rustup,cargo @ok1\n",
+            "step_rustup",
+        ),
+        ("image", "# @server ok1 ok@h1\n# @recipe image searxng:latest @ok1 --prune\n", "podman"),
     ];
     for (name, script, needle) in cases {
         let sb = Sandbox::new(&format!("directive-{name}"))?;
         let path = sb.script(script)?;
         let out = sb.run(&path, &[])?;
         assert_eq!(status_code(&out), 0, "{name} failed: {}", String::from_utf8_lossy(&out.stderr));
-        // Most directives run through the batch payload; `@reload` runs
+        // Most directives run through the batch payload; `@unit` with `--reload` runs
         // through its own `systemctl` batch. Check both transports.
         let payload = sb.read("ssh-stdin-ok@h1.txt");
         let seen = format!("{payload}\n{}", sb.ssh_log());

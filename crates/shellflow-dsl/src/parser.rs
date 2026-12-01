@@ -9,20 +9,29 @@ use crate::{
     is_valid_unit_name, is_valid_var_name, normalize_unit,
     plan::{
         ActiveState, AssertStep, Assertion, BackupStep, BuildStep, CopyEntry, CopyStep,
-        CredstoreStep, EnabledState, EnvEntry, ExecutionPlan, ExportVar, HelperStep, ImageStep,
-        InstallStep, LocalStep, ReleaseStep, ReloadStep, RemoteStep, SecretEntry, ServiceStep,
-        Step, Target, ToolchainStep, UnitInventoryStep, WaitStep, Workdir,
+        CredstoreStep, EnabledState, EnvEntry, ExecStep, ExecutionPlan, ExportVar, HelperStep,
+        ImageStep, InstallStep, LocalStep, Recipe, ReleaseStep, ReloadStep, RemoteStep,
+        SecretEntry, ServiceStep, Step, Target, ToolchainStep, TransferStep, UnitStep, WaitStep,
+        Workdir,
     },
     ssh_spec::SshSpec,
 };
 
 /// Block modes: lines accumulate in `local` mode until a `@remote`/`@copy`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum Mode {
     /// Lines run on the local machine.
     Local,
     /// Lines stream to the target hosts.
     Remote,
+}
+
+/// The parser selected by `@unit`.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum UnitMode {
+    Wait,
+    Reload,
+    Service,
 }
 
 /// Mutable state threaded through the scan.
@@ -104,17 +113,19 @@ impl State {
         let env = Arc::clone(&self.plan.env);
 
         let step = match self.mode {
-            Mode::Local => Step::Local(LocalStep { name, script, guard, timeout, export, env }),
-            Mode::Remote => Step::Remote(RemoteStep {
+            Mode::Local => {
+                Step::Exec(ExecStep::Local(LocalStep { name, script, guard, timeout, export, env }))
+            }
+            Mode::Remote => Step::Exec(ExecStep::Remote(RemoteStep {
                 name,
                 target: Target::at(self.target.clone(), self.target_line),
                 script,
                 guard,
                 timeout,
                 env,
-            }),
+            })),
         };
-        if matches!(step, Step::Remote(_)) {
+        if matches!(step, Step::Exec(ExecStep::Remote(_))) {
             self.last_target = Some(self.target.clone());
         }
         self.plan.steps.push(step);
@@ -171,27 +182,10 @@ impl State {
                 self.target_line = 0;
                 self.add_copy(payload, line)
             }
-            "wait_active" => self.add_wait(payload, line),
-            "reload" => self.add_reload(payload, line),
+            "unit" => self.add_unit(payload, line),
             "assert" => self.add_assert(payload, line),
-            "assert_health" => self.add_assert_health(payload, line),
-            "assert_port" => self.add_assert_port(payload, line),
-            "assert_port_free" => self.add_assert_port_free(payload, line),
-            "assert_enabled" => self.add_assert_enabled(payload, line),
-            "assert_rendered" => self.add_assert_rendered(payload, line),
-            "service" => self.add_service(payload, line),
+            "recipe" => self.add_recipe(payload, line),
             "install" => self.add_install(payload, line),
-            "backup" => self.add_backup(payload, line),
-            "credstore" => self.add_credstore(payload, line),
-            "assert_no_leak" => self.add_assert_no_leak(payload, line),
-            "assert_digest" => self.add_assert_digest(payload, line),
-            "assert_credstore" => self.add_assert_credstore(payload, line),
-            "unit_inventory" => self.add_unit_inventory(payload, line),
-            "helper" => self.add_helper(payload, line),
-            "release" => self.add_release(payload, line),
-            "build" => self.add_build(payload, line),
-            "toolchain" => self.add_toolchain(payload, line),
-            "image" => self.add_image(payload, line),
             "workdir" => self.add_workdir(payload, line),
             "export" => self.declare_export(payload, line),
             "timeout" => {
@@ -523,7 +517,7 @@ impl State {
             return Ok(());
         }
         match self.plan.steps.last_mut() {
-            Some(Step::Local(local)) => {
+            Some(Step::Exec(ExecStep::Local(local))) => {
                 local.export.extend(vars);
                 Ok(())
             }
@@ -616,18 +610,20 @@ impl State {
         // environment, so it must start a new step.
         let mergeable = name.is_none() &&
             self.plan.steps.last().is_some_and(|step| {
-                matches!(step, Step::Copy(existing)
+                matches!(step, Step::Transfer(TransferStep::Copy(existing))
                     if existing.target.text == target
                         && existing.delete == delete
                         && existing.excludes == excludes
                         && existing.timeout == timeout
                         && *existing.env == *env)
             });
-        if mergeable && let Some(Step::Copy(existing)) = self.plan.steps.last_mut() {
+        if mergeable &&
+            let Some(Step::Transfer(TransferStep::Copy(existing))) = self.plan.steps.last_mut()
+        {
             existing.entries.push(entry);
             return Ok(());
         }
-        self.plan.steps.push(Step::Copy(CopyStep {
+        self.plan.steps.push(Step::Transfer(TransferStep::Copy(CopyStep {
             name,
             entries: vec![entry],
             target: Target::at(target, line),
@@ -635,11 +631,130 @@ impl State {
             excludes,
             timeout,
             env,
-        }));
+        })));
         Ok(())
     }
 
-    /// Parse `# @wait_active <unit> @<target> [--timeout SECS]`.
+    /// Parse `# @unit <unit> @<target> [flags]`.
+    ///
+    /// This is the canonical lifecycle verb. The mode is selected by the
+    /// flags and the payload is delegated to the long-standing
+    /// `@unit` with `--wait-active`, `@unit` with `--reload`, or `@unit` parser, so their
+    /// validation and plan shapes are unchanged:
+    ///
+    /// * `--wait-active` waits for `ActiveState=active`;
+    /// * a standalone `--reload` uses the unit's `ExecReload` or `--signal`;
+    /// * service flags (`--verify`, `--enable`, `--restart`, `--force-start`) select the full
+    ///   lifecycle; `--wait` then waits for readiness.
+    fn add_unit(&mut self, payload: &str, line: usize) -> Result<(), ParseError> {
+        reject_guard(self.pending_guard.is_some(), "unit", line)?;
+        let (positional, flags) = split_flags(
+            payload,
+            &[
+                "--verify",
+                "--enable",
+                "--restart",
+                "--reload",
+                "--wait",
+                "--wait-active",
+                "--force-start",
+            ],
+            "unit",
+            line,
+        )?;
+        if positional.len() != 2 {
+            return Err(ParseError::InvalidDirective {
+                line,
+                directive: "unit".to_string(),
+                reason: "expected `<unit> @<target> [--verify] [--enable] [--restart] \
+                         [--reload] [--wait] [--wait-active] [--force-start] [--signal SIG] \
+                         [--timeout SECS]`"
+                    .to_string(),
+            });
+        }
+
+        let mut wait_active = false;
+        let mut reload = false;
+        let mut wait = false;
+        let mut service_flag = false;
+        let mut has_signal = false;
+        for (flag, value) in &flags {
+            match flag.as_str() {
+                "--wait-active" => wait_active = true,
+                "--reload" => reload = true,
+                "--signal" => {
+                    has_signal = true;
+                    flag_value(value, flag, "unit", line)?;
+                }
+                "--wait" => wait = true,
+                "--verify" | "--enable" | "--restart" | "--force-start" => service_flag = true,
+                "--timeout" => {}
+                other => return Err(unknown_flag("unit", other, line)),
+            }
+        }
+
+        if wait_active {
+            if reload || wait || has_signal || service_flag {
+                return Err(ParseError::InvalidDirective {
+                    line,
+                    directive: "unit".to_string(),
+                    reason: "`--wait-active` cannot be combined with reload or service flags"
+                        .to_string(),
+                });
+            }
+            return self
+                .add_wait(&Self::delegated_unit_payload(&positional, &flags, UnitMode::Wait), line);
+        }
+
+        if reload && !service_flag {
+            return self.add_reload(
+                &Self::delegated_unit_payload(&positional, &flags, UnitMode::Reload),
+                line,
+            );
+        }
+
+        if has_signal {
+            return Err(ParseError::InvalidDirective {
+                line,
+                directive: "unit".to_string(),
+                reason: "`--signal` requires a standalone `--reload` without service flags"
+                    .to_string(),
+            });
+        }
+
+        self.add_service(
+            &Self::delegated_unit_payload(&positional, &flags, UnitMode::Service),
+            line,
+        )
+    }
+
+    /// Rebuild the legacy payload for the parser selected by `@unit`.
+    fn delegated_unit_payload(
+        positional: &[String],
+        flags: &[(String, Option<String>)],
+        mode: UnitMode,
+    ) -> String {
+        let mut payload = format!("{} {}", positional[0], positional[1]);
+        for (flag, value) in flags {
+            if flag == "--wait-active" {
+                continue;
+            }
+            match mode {
+                UnitMode::Wait if flag != "--timeout" => continue,
+                UnitMode::Reload if flag == "--reload" => continue,
+                _ => {}
+            }
+            payload.push(' ');
+            payload.push_str(flag);
+            if let Some(value) = value {
+                payload.push(' ');
+                payload.push_str(value);
+            }
+        }
+        payload
+    }
+
+    /// Parse `# @unit <unit> @<target> --wait-active [--timeout SECS]`.
     ///
     /// The unit accepts `foo` or `foo.service`. Like `@copy`, `@only_if` is
     /// rejected (a wait has no script context to evaluate a guard in) while
@@ -678,27 +793,81 @@ impl State {
         }
         let target = require_target(&positional[1], "wait_active", line)?;
         self.last_target = Some(target.clone());
-        self.plan.steps.push(Step::Wait(WaitStep {
+        self.plan.steps.push(Step::Unit(UnitStep::Wait(WaitStep {
             name,
             target: Target::at(target, line),
             unit,
             timeout,
             interval_secs: 5,
-        }));
+        })));
         Ok(())
     }
 
-    /// Parse `# @assert <unit> [@<target>] [<state>]`.
+    /// Parse `# @recipe <name> <args…>` for a built-in high-level step.
+    ///
+    /// The recipe names are canonical spellings for the existing workflow
+    /// directives; those directives remain aliases.
+    fn add_recipe(&mut self, payload: &str, line: usize) -> Result<(), ParseError> {
+        let trimmed = payload.trim_start();
+        let (recipe, rest) = match trimmed.find(char::is_whitespace) {
+            Some(index) => (&trimmed[..index], trimmed[index..].trim_start()),
+            None => (trimmed, ""),
+        };
+        match recipe {
+            "toolchain" => self.add_toolchain(rest, line),
+            "image" => self.add_image(rest, line),
+            "backup" => self.add_backup(rest, line),
+            "credstore" => self.add_credstore(rest, line),
+            "helper" => self.add_helper(rest, line),
+            "release" => self.add_release(rest, line),
+            "build" => self.add_build(rest, line),
+            _ => Err(ParseError::InvalidDirective {
+                line,
+                directive: "recipe".to_string(),
+                reason: format!(
+                    "unknown recipe `{recipe}` (expected toolchain, image, backup, credstore, \
+                     helper, release, or build)"
+                ),
+            }),
+        }
+    }
+
+    /// Parse `# @assert <kind> <args…>` or the original unit form
+    /// `# @assert <unit> [@<target>] [<state>]`.
+    ///
+    /// The kind selects one of the existing checks; an unrecognized first
+    /// word falls back to the unit form, so `@assert dufs active @api`
+    /// keeps its meaning. The old `@assert_*` directives remain aliases.
+    fn add_assert(&mut self, payload: &str, line: usize) -> Result<(), ParseError> {
+        let trimmed = payload.trim_start();
+        let (kind, rest) = match trimmed.find(char::is_whitespace) {
+            Some(index) => (&trimmed[..index], trimmed[index..].trim_start()),
+            None => (trimmed, ""),
+        };
+        match kind {
+            "health" => self.add_assert_health(rest, line),
+            "port" => self.add_assert_port(rest, line),
+            "port-free" | "port_free" => self.add_assert_port_free(rest, line),
+            "enabled" => self.add_assert_enabled(rest, line),
+            "rendered" => self.add_assert_rendered(rest, line),
+            "no-leak" | "no_leak" => self.add_assert_no_leak(rest, line),
+            "digest" => self.add_assert_digest(rest, line),
+            "credstore" => self.add_assert_credstore(rest, line),
+            _ => self.add_assert_unit(payload, line),
+        }
+    }
+
+    /// Parse the original unit form `# @assert <unit> [@<target>] [<state>]`.
     ///
     /// The unit accepts `foo` or `foo.service`. The expected `ActiveState`
     /// defaults to `active` — the state a deployed service is supposed to
     /// be in — and the target is inherited from the previous step when it is
     /// not given, so the common case is one short line.
     ///
-    /// Like `@wait_active`, `@only_if` is rejected (an assertion has no
+    /// Like `@unit` with `--wait-active`, `@only_if` is rejected (an assertion has no
     /// script context to evaluate a guard in) while `@name` and `@timeout`
     /// apply.
-    fn add_assert(&mut self, payload: &str, line: usize) -> Result<(), ParseError> {
+    fn add_assert_unit(&mut self, payload: &str, line: usize) -> Result<(), ParseError> {
         reject_guard(self.pending_guard.is_some(), "assert", line)?;
         let name = self.pending_name.take();
         let timeout = self.pending_timeout.take();
@@ -767,7 +936,7 @@ impl State {
         Ok(())
     }
 
-    /// Parse `# @assert_health <url> [@<target>] [--expect CODES]`.
+    /// Parse `# @assert health <url> [@<target>] [--expect CODES]`.
     ///
     /// The URL must be an `http`/`https` address. The accepted status codes
     /// default to any 2xx or 3xx; `--expect 200,204` narrows them.
@@ -915,7 +1084,7 @@ impl State {
         Ok(())
     }
 
-    /// Parse `# @assert_port <port>[,<port>…] [@<target>]`.
+    /// Parse `# @assert port <port>[,<port>…] [@<target>]`.
     ///
     /// The ports must be listening on the target. The check waits for the
     /// step's budget (`@timeout`), which is what the hand-rolled
@@ -986,7 +1155,7 @@ impl State {
         Ok(())
     }
 
-    /// Parse `# @assert_rendered <path> [@<target>]`.
+    /// Parse `# @assert rendered <path> [@<target>]`.
     ///
     /// The file must exist and hold no unexpanded `${…}` placeholder: a
     /// rendered config that still carries a placeholder is a config that
@@ -1101,14 +1270,14 @@ impl State {
         }));
     }
 
-    /// Parse `# @reload <unit> @<target> [--signal SIG] [--wait] [--timeout SECS]`.
+    /// Parse `# @unit <unit> @<target> --reload [--signal SIG] [--wait] [--timeout SECS]`.
     ///
     /// A graceful reload: the unit's own `ExecReload=` is preferred, an
     /// explicit `--signal` is the second choice, and a reload that cannot be
     /// performed fails rather than silently degrading into a restart (a restart
     /// drops the connections the reload exists to preserve).
     ///
-    /// Like `@wait_active`, the unit accepts `foo` or `foo.service`, `@only_if`
+    /// Like `@unit` with `--wait-active`, the unit accepts `foo` or `foo.service`, `@only_if`
     /// is rejected (a reload has no script context), and `@name`/`@timeout`
     /// apply.
     fn add_reload(&mut self, payload: &str, line: usize) -> Result<(), ParseError> {
@@ -1163,18 +1332,18 @@ impl State {
         }
         let target = require_target(&positional[1], "reload", line)?;
         self.last_target = Some(target.clone());
-        self.plan.steps.push(Step::Reload(ReloadStep {
+        self.plan.steps.push(Step::Unit(UnitStep::Reload(ReloadStep {
             name,
             target: Target::at(target, line),
             unit,
             signal,
             wait,
             timeout,
-        }));
+        })));
         Ok(())
     }
 
-    /// Parse `# @service <unit> @<target> [--enable] [--restart] [--reload]
+    /// Parse `# @unit <unit> @<target> [--enable] [--restart] [--reload]
     /// [--wait] [--verify] [--force-start] [--timeout SECS]`.
     ///
     /// The step owns the whole lifecycle sequence, including the rule that
@@ -1235,7 +1404,7 @@ impl State {
         }
         let target = require_target(&positional[1], "service", line)?;
         self.last_target = Some(target.clone());
-        self.plan.steps.push(Step::Service(ServiceStep {
+        self.plan.steps.push(Step::Unit(UnitStep::Service(ServiceStep {
             name,
             target: Target::at(target, line),
             unit,
@@ -1246,7 +1415,7 @@ impl State {
             verify,
             force_start,
             timeout,
-        }));
+        })));
         Ok(())
     }
 
@@ -1318,7 +1487,7 @@ impl State {
         }
         let target = require_target(&positional[1], "install", line)?;
         self.last_target = Some(target.clone());
-        self.plan.steps.push(Step::Install(InstallStep {
+        self.plan.steps.push(Step::Transfer(TransferStep::Install(InstallStep {
             name,
             target: Target::at(target, line),
             src,
@@ -1327,11 +1496,11 @@ impl State {
             owner,
             dir_mode,
             timeout,
-        }));
+        })));
         Ok(())
     }
 
-    /// Parse `# @backup <path>… @<target> [--keep N] [--seal] [--dir PATH]`.
+    /// Parse `# @recipe backup <path>… @<target> [--keep N] [--seal] [--dir PATH]`.
     fn add_backup(&mut self, payload: &str, line: usize) -> Result<(), ParseError> {
         reject_guard(self.pending_guard.is_some(), "backup", line)?;
         let name = self.pending_name.take();
@@ -1412,7 +1581,7 @@ impl State {
             });
         }
         self.last_target = Some(target.clone());
-        self.plan.steps.push(Step::Backup(BackupStep {
+        self.plan.steps.push(Step::Recipe(Recipe::Backup(BackupStep {
             name,
             target: Target::at(target, line),
             paths,
@@ -1421,11 +1590,11 @@ impl State {
             seal,
             dir,
             timeout,
-        }));
+        })));
         Ok(())
     }
 
-    /// Parse `# @credstore <service> @<target> [--require KEY,…]`.
+    /// Parse `# @recipe credstore <service> @<target> [--require KEY,…]`.
     fn add_credstore(&mut self, payload: &str, line: usize) -> Result<(), ParseError> {
         reject_guard(self.pending_guard.is_some(), "credstore", line)?;
         let name = self.pending_name.take();
@@ -1474,17 +1643,17 @@ impl State {
         }
         let target = require_target(&positional[1], "credstore", line)?;
         self.last_target = Some(target.clone());
-        self.plan.steps.push(Step::Credstore(CredstoreStep {
+        self.plan.steps.push(Step::Recipe(Recipe::Credstore(CredstoreStep {
             name,
             target: Target::at(target, line),
             service,
             require,
             timeout,
-        }));
+        })));
         Ok(())
     }
 
-    /// Parse `# @assert_no_leak <unit> [@<target>] [--lines N]`.
+    /// Parse `# @assert no-leak <unit> [@<target>] [--lines N]`.
     fn add_assert_no_leak(&mut self, payload: &str, line: usize) -> Result<(), ParseError> {
         reject_guard(self.pending_guard.is_some(), "assert_no_leak", line)?;
         let name = self.pending_name.take();
@@ -1539,7 +1708,7 @@ impl State {
         Ok(())
     }
 
-    /// Parse `# @assert_digest <path> [@<target>] [--sha256 HEX] [--local PATH]`.
+    /// Parse `# @assert digest <path> [@<target>] [--sha256 HEX] [--local PATH]`.
     fn add_assert_digest(&mut self, payload: &str, line: usize) -> Result<(), ParseError> {
         reject_guard(self.pending_guard.is_some(), "assert_digest", line)?;
         let name = self.pending_name.take();
@@ -1595,7 +1764,7 @@ impl State {
         Ok(())
     }
 
-    /// Parse `# @assert_credstore <service> [@<target>]`.
+    /// Parse `# @assert credstore <service> [@<target>]`.
     fn add_assert_credstore(&mut self, payload: &str, line: usize) -> Result<(), ParseError> {
         reject_guard(self.pending_guard.is_some(), "assert_credstore", line)?;
         let name = self.pending_name.take();
@@ -1626,28 +1795,7 @@ impl State {
         Ok(())
     }
 
-    /// Parse `# @unit_inventory [@<target>]`.
-    fn add_unit_inventory(&mut self, payload: &str, line: usize) -> Result<(), ParseError> {
-        reject_guard(self.pending_guard.is_some(), "unit_inventory", line)?;
-        let name = self.pending_name.take();
-        let timeout = self.pending_timeout.take();
-
-        let (positional, _flags) = split_flags(payload, &[], "unit_inventory", line)?;
-        let target = self.resolve_assert_target(
-            positional.first().map(|t| t.trim_start_matches('@').trim().to_string()),
-            "unit_inventory",
-            line,
-        )?;
-        self.last_target = Some(target.clone());
-        self.plan.steps.push(Step::UnitInventory(UnitInventoryStep {
-            name,
-            target: Target::at(target, line),
-            timeout,
-        }));
-        Ok(())
-    }
-
-    /// Parse `# @helper [@<target>] [--source DIR] [--triple T]
+    /// Parse `# @recipe helper [@<target>] [--source DIR] [--triple T]
     /// [--install-path PATH]`.
     fn add_helper(&mut self, payload: &str, line: usize) -> Result<(), ParseError> {
         reject_guard(self.pending_guard.is_some(), "helper", line)?;
@@ -1697,18 +1845,18 @@ impl State {
             line,
         )?;
         self.last_target = Some(target.clone());
-        self.plan.steps.push(Step::Helper(HelperStep {
+        self.plan.steps.push(Step::Recipe(Recipe::Helper(HelperStep {
             name,
             target: Target::at(target, line),
             source,
             triple,
             install_path,
             timeout,
-        }));
+        })));
         Ok(())
     }
 
-    /// Parse `# @release <owner/repo> @<target> --installed-cmd CMD
+    /// Parse `# @recipe release <owner/repo> @<target> --installed-cmd CMD
     /// --asset PATTERN --to DIR`.
     ///
     /// Tracks a GitHub repository's releases: the runner resolves the newest
@@ -1827,7 +1975,7 @@ impl State {
             });
         }
         self.last_target = Some(target.clone());
-        self.plan.steps.push(Step::Release(ReleaseStep {
+        self.plan.steps.push(Step::Recipe(Recipe::Release(ReleaseStep {
             name,
             target: Target::at(target, line),
             repo,
@@ -1837,11 +1985,11 @@ impl State {
             base_url,
             sha256,
             timeout,
-        }));
+        })));
         Ok(())
     }
 
-    /// Parse `# @build <repo-url> @<target> --ref REF --build CMD
+    /// Parse `# @recipe build <repo-url> @<target> --ref REF --build CMD
     /// --artifacts A… --install-dirs D… [--prep CMD] [--units U…] [--version-flag F]
     /// [--min-free-gb N] [--workdir DIR] [--allow-branch]`.
     ///
@@ -2014,7 +2162,7 @@ impl State {
             }
         }
         self.last_target = Some(target.clone());
-        self.plan.steps.push(Step::Build(BuildStep {
+        self.plan.steps.push(Step::Recipe(Recipe::Build(BuildStep {
             name,
             target: Target::at(target, line),
             repo,
@@ -2029,11 +2177,11 @@ impl State {
             version_flag,
             min_free_gb,
             timeout,
-        }));
+        })));
         Ok(())
     }
 
-    /// Parse `# @toolchain <tool,…> @<target>`.
+    /// Parse `# @recipe toolchain <tool,…> @<target>`.
     ///
     /// The dozen `command -v X || skip; update X` wrappers in every fleet-wide
     /// update playbook, as data: the runner owns the per-tool quirks, so a
@@ -2098,16 +2246,16 @@ impl State {
         }
         let target = self.resolve_assert_target(target, "toolchain", line)?;
         self.last_target = Some(target.clone());
-        self.plan.steps.push(Step::Toolchain(ToolchainStep {
+        self.plan.steps.push(Step::Recipe(Recipe::Toolchain(ToolchainStep {
             name,
             target: Target::at(target, line),
             tools,
             timeout,
-        }));
+        })));
         Ok(())
     }
 
-    /// Parse `# @image <image…> @<target> [--prune]`.
+    /// Parse `# @recipe image <image…> @<target> [--prune]`.
     fn add_image(&mut self, payload: &str, line: usize) -> Result<(), ParseError> {
         reject_guard(self.pending_guard.is_some(), "image", line)?;
         let name = self.pending_name.take();
@@ -2164,17 +2312,17 @@ impl State {
         }
         let target = self.resolve_assert_target(target, "image", line)?;
         self.last_target = Some(target.clone());
-        self.plan.steps.push(Step::Image(ImageStep {
+        self.plan.steps.push(Step::Recipe(Recipe::Image(ImageStep {
             name,
             target: Target::at(target, line),
             images,
             prune,
             timeout,
-        }));
+        })));
         Ok(())
     }
 
-    /// Parse `# @assert_enabled <unit> <enabled|disabled|static|masked> [@<target>]`.
+    /// Parse `# @assert enabled <unit> <enabled|disabled|static|masked> [@<target>]`.
     fn add_assert_enabled(&mut self, payload: &str, line: usize) -> Result<(), ParseError> {
         reject_guard(self.pending_guard.is_some(), "assert_enabled", line)?;
         let name = self.pending_name.take();
@@ -2245,7 +2393,7 @@ impl State {
         Ok(())
     }
 
-    /// Parse `# @assert_port_free <port>,… [@<target>]`.
+    /// Parse `# @assert port-free <port>,… [@<target>]`.
     fn add_assert_port_free(&mut self, payload: &str, line: usize) -> Result<(), ParseError> {
         reject_guard(self.pending_guard.is_some(), "assert_port_free", line)?;
         let name = self.pending_name.take();
@@ -2390,7 +2538,7 @@ fn split_flags(
             continue;
         }
         // A flag takes the next token as its value. A value that looks like a
-        // flag is not consumed: `# @backup /p @t --dir --seal` means a missing
+        // flag is not consumed: `# @recipe backup /p @t --dir --seal` means a missing
         // `--dir` value, not a directory named `--seal`. The missing value is
         // kept as `None` so the directive can report `unknown flag` for
         // unknown flags and `expects a value` for known ones.
@@ -2588,7 +2736,7 @@ fn is_valid_alias_name(name: &str) -> bool {
         name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
-/// Whether a toolchain name is known to the `@toolchain` step.
+/// Whether a toolchain name is known to the `@recipe toolchain` step.
 fn is_known_tool(name: &str) -> bool {
     matches!(
         name,
@@ -2720,8 +2868,8 @@ mod tests {
     use crate::{
         error::ParseError,
         plan::{
-            ActiveState, AssertStep, Assertion, CopyStep, EnabledState, EnvEntry, ExportVar,
-            LocalStep, RemoteStep, Step, WaitStep,
+            ActiveState, AssertStep, Assertion, CopyStep, EnabledState, EnvEntry, ExecStep,
+            ExportVar, LocalStep, Recipe, RemoteStep, Step, TransferStep, UnitStep, WaitStep,
         },
     };
 
@@ -2731,28 +2879,28 @@ mod tests {
 
     fn as_local(step: &Step) -> Result<&LocalStep, String> {
         match step {
-            Step::Local(s) => Ok(s),
+            Step::Exec(ExecStep::Local(s)) => Ok(s),
             other => Err(format!("expected local step, got {other:?}")),
         }
     }
 
     fn as_remote(step: &Step) -> Result<&RemoteStep, String> {
         match step {
-            Step::Remote(s) => Ok(s),
+            Step::Exec(ExecStep::Remote(s)) => Ok(s),
             other => Err(format!("expected remote step, got {other:?}")),
         }
     }
 
     fn as_copy(step: &Step) -> Result<&CopyStep, String> {
         match step {
-            Step::Copy(s) => Ok(s),
+            Step::Transfer(TransferStep::Copy(s)) => Ok(s),
             other => Err(format!("expected copy step, got {other:?}")),
         }
     }
 
     fn as_wait(step: &Step) -> Result<&WaitStep, String> {
         match step {
-            Step::Wait(s) => Ok(s),
+            Step::Unit(UnitStep::Wait(s)) => Ok(s),
             other => Err(format!("expected wait step, got {other:?}")),
         }
     }
@@ -2766,65 +2914,254 @@ mod tests {
 
     fn as_service(step: &Step) -> Result<&crate::plan::ServiceStep, String> {
         match step {
-            Step::Service(s) => Ok(s),
+            Step::Unit(UnitStep::Service(s)) => Ok(s),
             other => Err(format!("expected service step, got {other:?}")),
         }
     }
 
     fn as_install(step: &Step) -> Result<&crate::plan::InstallStep, String> {
         match step {
-            Step::Install(s) => Ok(s),
+            Step::Transfer(TransferStep::Install(s)) => Ok(s),
             other => Err(format!("expected install step, got {other:?}")),
         }
     }
 
     fn as_backup(step: &Step) -> Result<&crate::plan::BackupStep, String> {
         match step {
-            Step::Backup(s) => Ok(s),
+            Step::Recipe(Recipe::Backup(s)) => Ok(s),
             other => Err(format!("expected backup step, got {other:?}")),
         }
     }
 
     fn as_credstore(step: &Step) -> Result<&crate::plan::CredstoreStep, String> {
         match step {
-            Step::Credstore(s) => Ok(s),
+            Step::Recipe(Recipe::Credstore(s)) => Ok(s),
             other => Err(format!("expected credstore step, got {other:?}")),
         }
     }
 
     fn as_helper(step: &Step) -> Result<&crate::plan::HelperStep, String> {
         match step {
-            Step::Helper(s) => Ok(s),
+            Step::Recipe(Recipe::Helper(s)) => Ok(s),
             other => Err(format!("expected helper step, got {other:?}")),
         }
     }
 
     fn as_release(step: &Step) -> Result<&crate::plan::ReleaseStep, String> {
         match step {
-            Step::Release(s) => Ok(s),
+            Step::Recipe(Recipe::Release(s)) => Ok(s),
             other => Err(format!("expected release step, got {other:?}")),
         }
     }
 
     fn as_build(step: &Step) -> Result<&crate::plan::BuildStep, String> {
         match step {
-            Step::Build(s) => Ok(s),
+            Step::Recipe(Recipe::Build(s)) => Ok(s),
             other => Err(format!("expected build step, got {other:?}")),
         }
     }
 
     fn as_toolchain(step: &Step) -> Result<&crate::plan::ToolchainStep, String> {
         match step {
-            Step::Toolchain(s) => Ok(s),
+            Step::Recipe(Recipe::Toolchain(s)) => Ok(s),
             other => Err(format!("expected toolchain step, got {other:?}")),
         }
     }
 
     fn as_image(step: &Step) -> Result<&crate::plan::ImageStep, String> {
         match step {
-            Step::Image(s) => Ok(s),
+            Step::Recipe(Recipe::Image(s)) => Ok(s),
             other => Err(format!("expected image step, got {other:?}")),
         }
+    }
+
+    #[test]
+    fn all_dsl_example_parses() -> Result<(), String> {
+        let plan = parse(include_str!("../../../examples/all-dsl.sh"))?;
+        let kinds: Vec<&str> = plan.steps.iter().map(Step::kind).collect();
+        for kind in [
+            "local",
+            "copy",
+            "remote",
+            "install",
+            "wait_active",
+            "reload",
+            "service",
+            "assert",
+            "backup",
+            "credstore",
+            "helper",
+            "release",
+            "build",
+            "toolchain",
+            "image",
+        ] {
+            assert!(kinds.contains(&kind), "all-dsl example is missing `{kind}`: {kinds:?}");
+        }
+        assert_eq!(plan.servers().len(), 2, "all-dsl example must declare @server");
+        assert_eq!(plan.groups().len(), 1, "all-dsl example must declare @group");
+        assert!(!plan.env().is_empty(), "all-dsl example must declare @env");
+        assert_eq!(plan.secrets().len(), 1, "all-dsl example must declare @secrets");
+        assert!(plan.workdir().is_some(), "all-dsl example must declare @workdir");
+
+        let local = plan
+            .steps()
+            .iter()
+            .find_map(|step| match step {
+                Step::Exec(ExecStep::Local(local)) => Some(local),
+                _ => None,
+            })
+            .ok_or("no local step")?;
+        assert_eq!(local.name.as_deref(), Some("stamp"));
+        assert!(local.export.iter().any(|export| export.name == "VERSION"));
+
+        let remote = plan
+            .steps()
+            .iter()
+            .find_map(|step| match step {
+                Step::Exec(ExecStep::Remote(remote)) => Some(remote),
+                _ => None,
+            })
+            .ok_or("no remote step")?;
+        assert_eq!(remote.name.as_deref(), Some("facts"));
+        assert_eq!(remote.guard.as_deref(), Some("true"));
+        assert_eq!(remote.timeout, Some(10));
+
+        let assertions = plan
+            .steps()
+            .iter()
+            .find_map(|step| match step {
+                Step::Assert(assert) => Some(assert),
+                _ => None,
+            })
+            .ok_or("no assert step")?;
+        assert_eq!(assertions.checks.len(), 9, "every assertion kind must be present");
+
+        let units = plan.steps().iter().filter(|step| step.kind() == "wait_active").count();
+        assert_eq!(units, 1);
+        let reloads = plan.steps().iter().filter(|step| step.kind() == "reload").count();
+        assert_eq!(reloads, 1);
+        let services = plan.steps().iter().filter(|step| step.kind() == "service").count();
+        assert_eq!(services, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn removed_directive_aliases_are_rejected() {
+        for directive in [
+            "assert_health",
+            "assert_port",
+            "assert_port_free",
+            "assert_enabled",
+            "assert_rendered",
+            "assert_no_leak",
+            "assert_digest",
+            "assert_credstore",
+            "service",
+            "reload",
+            "wait_active",
+            "backup",
+            "credstore",
+            "helper",
+            "release",
+            "build",
+            "toolchain",
+            "image",
+        ] {
+            let script = format!("# @server api api\n# @{directive} x @api\n");
+            assert!(parse(&script).is_err(), "`@{directive}` must be removed");
+        }
+    }
+
+    #[test]
+    fn recipe_dispatches_to_the_existing_steps() -> Result<(), String> {
+        let cases = [
+            ("# @recipe toolchain go @api\n", "toolchain"),
+            ("# @recipe image app:latest @api\n", "image"),
+            ("# @recipe backup /etc/x @api\n", "backup"),
+            ("# @recipe credstore dufs @api\n", "credstore"),
+            ("# @recipe helper @api\n", "helper"),
+            (
+                "# @recipe release sigoden/dufs @api --installed-cmd /opt/dufs/bin/dufs \
+                 --asset dufs-{tag}-x86_64-unknown-linux-musl.tar.gz --to /opt/dufs/bin\n",
+                "release",
+            ),
+            (
+                "# @recipe build https://github.com/x/y.git @api --ref abc123 --build cargo \
+                 --artifacts target/release/app --install-dirs /opt/app/bin\n",
+                "build",
+            ),
+        ];
+        for (directive, kind) in cases {
+            let plan = parse(&format!("# @server api api\n{directive}"))?;
+            let step = plan.steps.last().ok_or("no step")?;
+            assert_eq!(step.kind(), kind, "{directive}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recipe_rejects_unknown_names() {
+        let err = parse("# @server api api\n# @recipe shell echo hi @api\n").unwrap_err();
+        assert!(err.contains("unknown recipe"), "{err}");
+    }
+
+    #[test]
+    fn assert_selects_a_check_kind() -> Result<(), String> {
+        let hash = "0".repeat(64);
+        let script = format!(
+            "# @server api api\n\
+             # @assert health http://127.0.0.1:8080/health @api\n\
+             # @assert port 8080 @api\n\
+             # @assert port-free 3000 @api\n\
+             # @assert enabled dufs enabled @api\n\
+             # @assert rendered /run/app/config.toml @api\n\
+             # @assert no-leak dufs @api\n\
+             # @assert digest /run/app/config.toml --sha256 {hash} @api\n\
+             # @assert credstore dufs @api\n"
+        );
+        let plan = parse(&script)?;
+        assert_eq!(plan.steps.len(), 1);
+        let checks = &as_assert(&plan.steps[0])?.checks;
+        assert_eq!(checks.len(), 8);
+        assert!(matches!(checks[0], Assertion::Health { .. }));
+        assert!(matches!(checks[1], Assertion::Port { .. }));
+        assert!(matches!(checks[2], Assertion::PortFree { .. }));
+        assert!(matches!(checks[3], Assertion::Enabled { .. }));
+        assert!(matches!(checks[4], Assertion::Rendered { .. }));
+        assert!(matches!(checks[5], Assertion::NoLeak { .. }));
+        assert!(matches!(checks[6], Assertion::Digest { .. }));
+        assert!(matches!(checks[7], Assertion::Credstore { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn assert_kind_words_can_be_unit_names_with_a_service_suffix() -> Result<(), String> {
+        let plan = parse("# @server api api\n# @assert health.service active @api\n")?;
+        let step = as_assert(&plan.steps[0])?;
+        assert_eq!(
+            step.checks,
+            vec![Assertion::UnitState {
+                unit: "health.service".to_string(),
+                state: ActiveState::Active,
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn assert_port_free_and_no_leak_accept_underscore_kinds() -> Result<(), String> {
+        let plan = parse(
+            "# @server api api\n\
+             # @assert port_free 3000 @api\n\
+             # @assert no_leak dufs @api\n",
+        )?;
+        let checks = &as_assert(&plan.steps[0])?.checks;
+        assert!(
+            matches!(checks[0], Assertion::PortFree { ref ports } if ports.len() == 1 && ports[0] == 3000)
+        );
+        assert!(matches!(&checks[1], Assertion::NoLeak { unit, .. } if unit == "dufs.service"));
+        Ok(())
     }
 
     #[test]
@@ -2875,7 +3212,7 @@ mod tests {
         let plan = parse(
             "# @server api api\n\
              # @assert dufs @api\n\
-             # @assert_health http://127.0.0.1:8080/health @api\n",
+             # @assert health http://127.0.0.1:8080/health @api\n",
         )?;
         // Two checks, one step: the group costs one round trip.
         assert_eq!(plan.steps.len(), 1, "{:?}", plan.steps);
@@ -2900,7 +3237,7 @@ mod tests {
     fn assert_health_parses_the_url_and_the_expected_codes() -> Result<(), String> {
         let plan = parse(
             "# @server api api\n\
-             # @assert_health http://127.0.0.1:8080/health --expect 200,204 @api\n",
+             # @assert health http://127.0.0.1:8080/health --expect 200,204 @api\n",
         )?;
         let step = as_assert(&plan.steps[0])?;
         assert_eq!(
@@ -2918,7 +3255,7 @@ mod tests {
 
     #[test]
     fn assert_health_defaults_to_any_2xx_or_3xx() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @assert_health http://x/health @api\n")?;
+        let plan = parse("# @server api api\n# @assert health http://x/health @api\n")?;
         let step = as_assert(&plan.steps[0])?;
         assert_eq!(
             step.checks,
@@ -2947,9 +3284,9 @@ mod tests {
             // Two targets.
             "# @server api api\n# @assert dufs @api @api2\n",
             // A URL that is not http.
-            "# @server api api\n# @assert_health file:///etc/passwd @api\n",
+            "# @server api api\n# @assert health file:///etc/passwd @api\n",
             // A malformed status code.
-            "# @server api api\n# @assert_health http://x/ --expect abc @api\n",
+            "# @server api api\n# @assert health http://x/ --expect abc @api\n",
         ] {
             assert!(parse(script).is_err(), "expected an error for:\n{script}");
         }
@@ -2957,7 +3294,7 @@ mod tests {
 
     #[test]
     fn assert_port_parses_the_ports() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @assert_port 5000 8080,9090 @api\n")?;
+        let plan = parse("# @server api api\n# @assert port 5000 8080,9090 @api\n")?;
         let step = as_assert(&plan.steps[0])?;
         assert_eq!(
             step.checks,
@@ -2968,7 +3305,7 @@ mod tests {
 
     #[test]
     fn assert_rendered_parses_the_path() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @assert_rendered /run/app/config.toml @api\n")?;
+        let plan = parse("# @server api api\n# @assert rendered /run/app/config.toml @api\n")?;
         let step = as_assert(&plan.steps[0])?;
         assert_eq!(
             step.checks,
@@ -2983,8 +3320,8 @@ mod tests {
             "# @server api api\n\
              # @remote api\n\
              sudo systemctl restart app\n\
-             # @assert_port 8080\n\
-             # @assert_rendered /run/app/config.toml\n",
+             # @assert port 8080\n\
+             # @assert rendered /run/app/config.toml\n",
         )?;
         let step = plan.steps.last().ok_or("no step")?;
         let assert = as_assert(step)?;
@@ -2997,11 +3334,11 @@ mod tests {
     fn assert_port_rejects_bad_shapes() {
         for script in [
             // No port.
-            "# @server api api\n# @assert_port @api\n",
+            "# @server api api\n# @assert port @api\n",
             // A port that is not a number.
-            "# @server api api\n# @assert_port http @api\n",
+            "# @server api api\n# @assert port http @api\n",
             // Port zero.
-            "# @server api api\n# @assert_port 0 @api\n",
+            "# @server api api\n# @assert port 0 @api\n",
         ] {
             assert!(parse(script).is_err(), "expected an error for:\n{script}");
         }
@@ -3009,7 +3346,7 @@ mod tests {
 
     #[test]
     fn assert_rendered_rejects_a_relative_path() {
-        let script = "# @server api api\n# @assert_rendered config.toml @api\n";
+        let script = "# @server api api\n# @assert rendered config.toml @api\n";
         let err = parse(script).expect_err("should fail");
         assert!(err.contains("absolute"), "{err}");
     }
@@ -3022,8 +3359,71 @@ mod tests {
     }
 
     #[test]
+    fn unit_selects_the_lifecycle_mode() -> Result<(), String> {
+        let plan = parse("# @server api api\n# @unit dufs @api --wait-active --timeout 30\n")?;
+        let Step::Unit(UnitStep::Wait(wait)) = &plan.steps[0] else {
+            return Err("expected wait step".to_string());
+        };
+        assert_eq!(wait.unit, "dufs.service");
+        assert_eq!(wait.timeout, Some(30));
+
+        let plan = parse(
+            "# @server api api\n\
+             # @unit dufs @api --reload --signal SIGUSR1 --wait --timeout 30\n",
+        )?;
+        let Step::Unit(UnitStep::Reload(reload)) = &plan.steps[0] else {
+            return Err("expected reload step".to_string());
+        };
+        assert_eq!(reload.unit, "dufs.service");
+        assert_eq!(reload.signal.as_deref(), Some("SIGUSR1"));
+        assert!(reload.wait);
+        assert_eq!(reload.timeout, Some(30));
+
+        let plan = parse("# @server api api\n# @unit dufs @api --reload\n")?;
+        let Step::Unit(UnitStep::Reload(reload)) = &plan.steps[0] else {
+            return Err("expected reload step".to_string());
+        };
+        assert!(reload.signal.is_none());
+        assert!(!reload.wait);
+
+        let plan = parse(
+            "# @server api api\n\
+             # @unit dufs @api --verify --enable --restart --wait --timeout 60\n",
+        )?;
+        let Step::Unit(UnitStep::Service(service)) = &plan.steps[0] else {
+            return Err("expected service step".to_string());
+        };
+        assert!(service.verify);
+        assert!(service.enable);
+        assert!(service.restart);
+        assert!(service.wait);
+        assert_eq!(service.timeout, Some(60));
+
+        let plan = parse("# @server api api\n# @unit dufs @api --reload --verify\n")?;
+        let Step::Unit(UnitStep::Service(service)) = &plan.steps[0] else {
+            return Err("expected service step".to_string());
+        };
+        assert!(service.reload);
+        assert!(service.verify);
+        Ok(())
+    }
+
+    #[test]
+    fn unit_rejects_conflicting_modes() {
+        for script in [
+            "# @server api api\n# @unit dufs @api --wait-active --reload\n",
+            "# @server api api\n# @unit dufs @api --wait-active --wait\n",
+            "# @server api api\n# @unit dufs @api --signal SIGUSR1\n",
+            "# @server api api\n# @unit dufs @api --reload --signal SIGUSR1 --verify\n",
+            "# @server api api\n# @unit dufs\n",
+        ] {
+            assert!(parse(script).is_err(), "{script}");
+        }
+    }
+
+    #[test]
     fn wait_active_parses_unit_and_target() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @wait_active zenoh.service @api\n")?;
+        let plan = parse("# @server api api\n# @unit zenoh.service @api --wait-active\n")?;
         let step = as_wait(&plan.steps[0])?;
         assert_eq!(step.unit, "zenoh.service");
         assert_eq!(step.target.text, "api");
@@ -3033,7 +3433,7 @@ mod tests {
 
     #[test]
     fn wait_active_appends_service_suffix_and_timeout() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @wait_active sws @api --timeout 60\n")?;
+        let plan = parse("# @server api api\n# @unit sws @api --wait-active --timeout 60\n")?;
         let step = as_wait(&plan.steps[0])?;
         assert_eq!(step.unit, "sws.service");
         assert_eq!(step.timeout, Some(60));
@@ -3044,10 +3444,10 @@ mod tests {
     fn reload_parses_unit_target_and_flags() -> Result<(), String> {
         let plan = parse(
             "# @server api api\n\
-             # @reload sws @api --signal SIGUSR1 --wait --timeout 60\n",
+             # @unit sws @api --reload --signal SIGUSR1 --wait --timeout 60\n",
         )?;
         let step = plan.steps.first().ok_or("no step")?;
-        let crate::plan::Step::Reload(reload) = step else {
+        let crate::plan::Step::Unit(UnitStep::Reload(reload)) = step else {
             return Err("not a reload step".to_string());
         };
         assert_eq!(reload.unit, "sws.service");
@@ -3060,9 +3460,9 @@ mod tests {
 
     #[test]
     fn reload_defaults_to_no_signal_and_no_wait() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @reload sws @api\n")?;
+        let plan = parse("# @server api api\n# @unit sws @api --reload\n")?;
         let step = plan.steps.first().ok_or("no step")?;
-        let crate::plan::Step::Reload(reload) = step else {
+        let crate::plan::Step::Unit(UnitStep::Reload(reload)) = step else {
             return Err("not a reload step".to_string());
         };
         assert!(reload.signal.is_none());
@@ -3073,12 +3473,12 @@ mod tests {
     #[test]
     fn reload_rejects_bad_shapes() {
         for bad in [
-            "# @server api api\n# @reload @api\n",
-            "# @server api api\n# @reload ../evil @api\n",
-            "# @server api api\n# @reload sws\n",
-            "# @server api api\n# @reload 'sws; id' @api\n",
-            "# @server api api\n# @reload sws @api --signal 'SIG; id'\n",
-            "# @server api api\n# @reload sws @api --timeout 0\n",
+            "# @server api api\n# @unit @api --reload\n",
+            "# @server api api\n# @unit ../evil @api --reload\n",
+            "# @server api api\n# @unit sws --reload\n",
+            "# @server api api\n# @unit 'sws; id' @api --reload\n",
+            "# @server api api\n# @unit sws @api --reload --signal 'SIG; id'\n",
+            "# @server api api\n# @unit sws @api --reload --timeout 0\n",
         ] {
             assert!(parse(bad).is_err(), "should reject: {bad}");
         }
@@ -3087,19 +3487,19 @@ mod tests {
     #[test]
     fn wait_active_rejects_bad_shapes() {
         for script in [
-            "# @server api api\n# @wait_active @api\n",
-            "# @server api api\n# @wait_active ../evil @api\n",
-            "# @server api api\n# @wait_active sws @api --timeout 0\n",
-            "# @server api api\n# @wait_active sws\n",
+            "# @server api api\n# @unit @api --wait-active\n",
+            "# @server api api\n# @unit ../evil @api --wait-active\n",
+            "# @server api api\n# @unit sws @api --wait-active --timeout 0\n",
+            "# @server api api\n# @unit sws --wait-active\n",
             // A unit name is interpolated into `systemctl is-active <unit>`,
             // so anything that is not a plain unit name is refused: a space
             // or a `;` would inject a second command.
-            "# @server api api\n# @wait_active 'sws; id' @api\n",
-            "# @server api api\n# @wait_active 'sws id' @api\n",
+            "# @server api api\n# @unit 'sws; id' @api --wait-active\n",
+            "# @server api api\n# @unit 'sws id' @api --wait-active\n",
             // A leading dot is not a unit name either.
-            "# @server api api\n# @wait_active .hidden @api\n",
+            "# @server api api\n# @unit .hidden @api --wait-active\n",
             // The `--timeout` flag needs a unit and a target beside it.
-            "# @server api api\n# @wait_active --timeout 30\n",
+            "# @server api api\n# @unit --timeout 30 --wait-active\n",
         ] {
             parse_script(script).expect_err("malformed wait_active must fail");
         }
@@ -3108,7 +3508,7 @@ mod tests {
     #[test]
     fn wait_active_accepts_a_unit_with_the_usual_punctuation() -> Result<(), String> {
         // systemd unit names carry `-`, `_`, `.`, `@` and `:`.
-        let plan = parse("# @server api api\n# @wait_active my-app_2.service @api\n")?;
+        let plan = parse("# @server api api\n# @unit my-app_2.service @api --wait-active\n")?;
         let step = as_wait(&plan.steps[0])?;
         assert_eq!(step.unit, "my-app_2.service");
         Ok(())
@@ -3116,7 +3516,7 @@ mod tests {
 
     #[test]
     fn wait_active_takes_pending_name() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @name ready\n# @wait_active sws @api\n")?;
+        let plan = parse("# @server api api\n# @name ready\n# @unit sws @api --wait-active\n")?;
         let step = as_wait(&plan.steps[0])?;
         assert_eq!(step.name.as_deref(), Some("ready"));
         Ok(())
@@ -3454,8 +3854,8 @@ mod tests {
              echo after\n",
         )?;
         assert_eq!(plan.steps.len(), 3);
-        assert!(matches!(plan.steps[0], Step::Remote(_)));
-        assert!(matches!(plan.steps[1], Step::Copy(_)));
+        assert!(matches!(plan.steps[0], Step::Exec(ExecStep::Remote(_))));
+        assert!(matches!(plan.steps[1], Step::Transfer(TransferStep::Copy(_))));
         let after = as_local(&plan.steps[2])?;
         assert_eq!(after.script, "echo after\n");
         Ok(())
@@ -3966,7 +4366,7 @@ mod tests {
     fn service_parses_unit_target_and_flags() -> Result<(), String> {
         let plan = parse(
             "# @server api api\n\
-             # @service dufs @api --enable --restart --wait --verify\n",
+             # @unit dufs @api --enable --restart --wait --verify\n",
         )?;
         let step = as_service(&plan.steps[0])?;
         assert_eq!(step.unit, "dufs.service");
@@ -3982,27 +4382,27 @@ mod tests {
 
     #[test]
     fn service_accepts_a_bare_unit_name() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @service dufs.service @api\n")?;
+        let plan = parse("# @server api api\n# @unit dufs.service @api\n")?;
         assert_eq!(as_service(&plan.steps[0])?.unit, "dufs.service");
         Ok(())
     }
 
     #[test]
     fn service_requires_a_target() {
-        let err = parse("# @server api api\n# @service dufs\n").unwrap_err();
+        let err = parse("# @server api api\n# @unit dufs\n").unwrap_err();
         assert!(err.contains("expected `<unit> @<target>"), "{err}");
     }
 
     #[test]
     fn service_rejects_an_unknown_flag() {
-        let err = parse("# @server api api\n# @service dufs @api --nope\n").unwrap_err();
+        let err = parse("# @server api api\n# @unit dufs @api --nope\n").unwrap_err();
         assert!(err.contains("unknown flag `--nope`"), "{err}");
     }
 
     #[test]
     fn service_rejects_only_if() {
-        let err = parse("# @server api api\n# @only_if true\n# @service dufs @api\n").unwrap_err();
-        assert!(err.contains("`@only_if` is not supported on `@service`"), "{err}");
+        let err = parse("# @server api api\n# @only_if true\n# @unit dufs @api\n").unwrap_err();
+        assert!(err.contains("`@only_if` is not supported on `@unit`"), "{err}");
     }
 
     #[test]
@@ -4050,7 +4450,7 @@ mod tests {
     fn backup_parses_paths_keep_and_seal() -> Result<(), String> {
         let plan = parse(
             "# @server api api\n\
-             # @backup /etc/systemd/system/dufs.service /opt/dufs/etc/config.toml @api \
+             # @recipe backup /etc/systemd/system/dufs.service /opt/dufs/etc/config.toml @api \
              --keep 5 --seal\n",
         )?;
         let step = as_backup(&plan.steps[0])?;
@@ -4066,20 +4466,21 @@ mod tests {
 
     #[test]
     fn backup_rejects_a_relative_path() {
-        let err = parse("# @server api api\n# @backup etc/dufs.service @api\n").unwrap_err();
+        let err = parse("# @server api api\n# @recipe backup etc/dufs.service @api\n").unwrap_err();
         assert!(err.contains("the path must be absolute"), "{err}");
     }
 
     #[test]
     fn backup_rejects_a_zero_keep() {
-        let err =
-            parse("# @server api api\n# @backup /etc/dufs.service @api --keep 0\n").unwrap_err();
+        let err = parse("# @server api api\n# @recipe backup /etc/dufs.service @api --keep 0\n")
+            .unwrap_err();
         assert!(err.contains("must be greater than zero"), "{err}");
     }
 
     #[test]
     fn credstore_parses_service_and_required_keys() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @credstore dufs @api --require TOKEN,API_KEY\n")?;
+        let plan =
+            parse("# @server api api\n# @recipe credstore dufs @api --require TOKEN,API_KEY\n")?;
         let step = as_credstore(&plan.steps[0])?;
         assert_eq!(step.service, "dufs");
         assert_eq!(step.target.text, "api");
@@ -4091,7 +4492,7 @@ mod tests {
     fn helper_parses_source_and_triple() -> Result<(), String> {
         let plan = parse(
             "# @server api api\n\
-             # @helper @api --source /src/shellflow --triple x86_64-unknown-linux-musl\n",
+             # @recipe helper @api --source /src/shellflow --triple x86_64-unknown-linux-musl\n",
         )?;
         let step = as_helper(&plan.steps[0])?;
         assert_eq!(step.target.text, "api");
@@ -4103,14 +4504,14 @@ mod tests {
 
     #[test]
     fn helper_inherits_the_previous_target() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @copy a -> b @api\n# @helper\n")?;
+        let plan = parse("# @server api api\n# @copy a -> b @api\n# @recipe helper\n")?;
         assert_eq!(as_helper(&plan.steps[1])?.target.text, "api");
         Ok(())
     }
 
     #[test]
     fn assert_no_leak_parses_unit_and_lines() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @assert_no_leak dufs @api --lines 500\n")?;
+        let plan = parse("# @server api api\n# @assert no-leak dufs @api --lines 500\n")?;
         let step = as_assert(&plan.steps[0])?;
         assert_eq!(
             step.checks,
@@ -4123,7 +4524,7 @@ mod tests {
     fn assert_digest_parses_path_and_expected_hash() -> Result<(), String> {
         let hash = "a".repeat(64);
         let plan = parse(&format!(
-            "# @server api api\n# @assert_digest /opt/dufs/etc/config.toml @api --sha256 {hash}\n"
+            "# @server api api\n# @assert digest /opt/dufs/etc/config.toml @api --sha256 {hash}\n"
         ))?;
         let step = as_assert(&plan.steps[0])?;
         assert_eq!(
@@ -4139,13 +4540,13 @@ mod tests {
 
     #[test]
     fn assert_digest_rejects_a_short_hash() {
-        let err = parse("# @server api api\n# @assert_digest /a @api --sha256 abc\n").unwrap_err();
+        let err = parse("# @server api api\n# @assert digest /a @api --sha256 abc\n").unwrap_err();
         assert!(err.contains("64 hex characters"), "{err}");
     }
 
     #[test]
     fn assert_credstore_parses_the_service() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @assert_credstore dufs @api\n")?;
+        let plan = parse("# @server api api\n# @assert credstore dufs @api\n")?;
         let step = as_assert(&plan.steps[0])?;
         assert_eq!(step.checks, vec![Assertion::Credstore { service: "dufs".to_string() }]);
         Ok(())
@@ -4155,21 +4556,11 @@ mod tests {
     fn new_assertions_merge_into_one_step() -> Result<(), String> {
         let plan = parse(
             "# @server api api\n\
-             # @assert_no_leak dufs @api\n\
-             # @assert_credstore dufs @api\n",
+             # @assert no-leak dufs @api\n\
+             # @assert credstore dufs @api\n",
         )?;
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(as_assert(&plan.steps[0])?.checks.len(), 2);
-        Ok(())
-    }
-
-    #[test]
-    fn unit_inventory_inherits_the_target() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @copy a -> b @api\n# @unit_inventory\n")?;
-        match &plan.steps[1] {
-            Step::UnitInventory(s) => assert_eq!(s.target.text, "api"),
-            other => return Err(format!("expected unit_inventory step, got {other:?}")),
-        }
         Ok(())
     }
 
@@ -4208,7 +4599,7 @@ mod tests {
             .steps
             .iter()
             .filter_map(|s| match s {
-                Step::Copy(c) => Some(c),
+                Step::Transfer(TransferStep::Copy(c)) => Some(c),
                 _ => None,
             })
             .collect();
@@ -4223,7 +4614,7 @@ mod tests {
         // The charset check used to accept anything alphanumeric, so
         // `@assert foo banana` parsed and then failed on the target — after
         // the deploy had run. The legal set is `systemctl is-active`'s, and it
-        // is the same set `@assert_enabled` validates against.
+        // is the same set `@assert enabled` validates against.
         let err = parse("# @server api api\n# @assert dufs @api not-running\n").unwrap_err();
         assert!(err.contains("invalid state `not-running`"), "{err}");
         assert!(err.contains("active, reloading, inactive"), "{err}");
@@ -4239,7 +4630,7 @@ mod tests {
     fn a_health_check_accepts_a_method_and_a_header() -> Result<(), String> {
         let plan = parse(
             "# @server api api\n\
-             # @assert_health http://x/ @api --method POST --header Content-Type:application/json\n",
+             # @assert health http://x/ @api --method POST --header Content-Type:application/json\n",
         )?;
         let step = as_assert(&plan.steps[0])?;
         let Assertion::Health { method, headers, .. } = &step.checks[0] else {
@@ -4253,11 +4644,11 @@ mod tests {
     #[test]
     fn a_quoted_flag_value_survives_the_shared_tokenizer() -> Result<(), String> {
         // Every directive tokenizes with `split_words`, so a quoted value is
-        // one word everywhere. `@assert_health … --body 'hello world'` used
+        // one word everywhere. `@assert health … --body 'hello world'` used
         // to split into three tokens and fail with "duplicate URL".
         let plan = parse(
             "# @server api api\n\
-             # @assert_health http://x/ @api --method POST --body 'hello world' --header 'X-Test: a b'\n",
+             # @assert health http://x/ @api --method POST --body 'hello world' --header 'X-Test: a b'\n",
         )?;
         let step = as_assert(&plan.steps[0])?;
         let Assertion::Health { body, headers, .. } = &step.checks[0] else {
@@ -4282,13 +4673,13 @@ mod tests {
     #[test]
     fn a_health_check_rejects_a_non_alphabetic_method() {
         let err =
-            parse("# @server api api\n# @assert_health http://x/ @api --method G3T\n").unwrap_err();
+            parse("# @server api api\n# @assert health http://x/ @api --method G3T\n").unwrap_err();
         assert!(err.contains("invalid HTTP method"), "{err}");
     }
 
     #[test]
     fn a_health_check_rejects_a_header_without_a_colon() {
-        let err = parse("# @server api api\n# @assert_health http://x/ @api --header nope\n")
+        let err = parse("# @server api api\n# @assert health http://x/ @api --header nope\n")
             .unwrap_err();
         assert!(err.contains("invalid header"), "{err}");
     }
@@ -4296,7 +4687,7 @@ mod tests {
     #[test]
     fn a_health_check_rejects_an_unknown_flag() {
         let err =
-            parse("# @server api api\n# @assert_health http://x/ @api --bogus\n").unwrap_err();
+            parse("# @server api api\n# @assert health http://x/ @api --bogus\n").unwrap_err();
         assert!(err.contains("unknown flag `--bogus`"), "{err}");
     }
 
@@ -4304,14 +4695,14 @@ mod tests {
     fn a_health_check_rejects_a_url_with_a_control_character() {
         // A URL cannot carry a space (the payload is split on whitespace),
         // but a control character reaches the check and must be rejected.
-        let err = parse("# @server api api\n# @assert_health http://x/a\u{1}b @api\n").unwrap_err();
+        let err = parse("# @server api api\n# @assert health http://x/a\u{1}b @api\n").unwrap_err();
         assert!(err.contains("must not contain whitespace"), "{err}");
     }
 
     #[test]
     fn a_reload_accepts_a_wait_flag() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @reload dufs @api --wait\n")?;
-        let Step::Reload(reload) = &plan.steps[0] else {
+        let plan = parse("# @server api api\n# @unit dufs @api --reload --wait\n")?;
+        let Step::Unit(UnitStep::Reload(reload)) = &plan.steps[0] else {
             return Err("not a reload step".to_string());
         };
         assert!(reload.wait);
@@ -4321,26 +4712,29 @@ mod tests {
 
     #[test]
     fn a_reload_rejects_a_flag_without_a_value() {
-        let err = parse("# @server api api\n# @reload dufs @api --timeout\n").unwrap_err();
+        let err = parse("# @server api api\n# @unit dufs @api --reload --timeout\n").unwrap_err();
         assert!(err.contains("`--timeout` expects a value"), "{err}");
     }
 
     #[test]
     fn a_reload_rejects_an_unsafe_signal() {
-        let err = parse("# @server api api\n# @reload dufs @api --signal 'SIG;rm'\n").unwrap_err();
+        let err =
+            parse("# @server api api\n# @unit dufs @api --reload --signal 'SIG;rm'\n").unwrap_err();
         assert!(err.contains("invalid signal"), "{err}");
     }
 
     #[test]
     fn a_reload_rejects_a_non_numeric_timeout() {
-        let err = parse("# @server api api\n# @reload dufs @api --timeout soon\n").unwrap_err();
+        let err =
+            parse("# @server api api\n# @unit dufs @api --reload --timeout soon\n").unwrap_err();
         assert!(err.contains("invalid seconds"), "{err}");
     }
 
     #[test]
     fn a_reload_rejects_an_unsafe_unit_name() {
         for unit in ["a..b", ".foo", "..foo", "a;b"] {
-            let err = parse(&format!("# @server api api\n# @reload {unit} @api\n")).unwrap_err();
+            let err =
+                parse(&format!("# @server api api\n# @unit {unit} @api --reload\n")).unwrap_err();
             assert!(err.contains("unsafe unit name"), "{unit}: {err}");
         }
     }
@@ -4349,21 +4743,21 @@ mod tests {
     fn template_units_are_accepted_by_every_unit_directive() {
         // systemd template units (`getty@tty1.service`) are legitimate names,
         // so `@` and `:` are part of the single shared unit charset —
-        // `@service` accepts them exactly like `@reload`/`@wait_active`.
-        let plan = parse("# @server api api\n# @service getty@tty1 @api\n").unwrap();
-        let Step::Service(step) = &plan.steps[0] else {
+        // `@unit` accepts them in every lifecycle mode.
+        let plan = parse("# @server api api\n# @unit getty@tty1 @api\n").unwrap();
+        let Step::Unit(UnitStep::Service(step)) = &plan.steps[0] else {
             panic!("expected a service step");
         };
         assert_eq!(step.unit, "getty@tty1.service");
 
-        let plan = parse("# @server api api\n# @reload getty@tty1 @api\n").unwrap();
-        let Step::Reload(step) = &plan.steps[0] else {
+        let plan = parse("# @server api api\n# @unit getty@tty1 @api --reload\n").unwrap();
+        let Step::Unit(UnitStep::Reload(step)) = &plan.steps[0] else {
             panic!("expected a reload step");
         };
         assert_eq!(step.unit, "getty@tty1.service");
 
-        let plan = parse("# @server api api\n# @wait_active getty@tty1 @api\n").unwrap();
-        let Step::Wait(step) = &plan.steps[0] else {
+        let plan = parse("# @server api api\n# @unit getty@tty1 @api --wait-active\n").unwrap();
+        let Step::Unit(UnitStep::Wait(step)) = &plan.steps[0] else {
             panic!("expected a wait step");
         };
         assert_eq!(step.unit, "getty@tty1.service");
@@ -4373,10 +4767,11 @@ mod tests {
     fn reload_flags_parse_in_any_position() {
         // The flag vocabulary is `split_flags`, so flags may appear anywhere
         // after `<unit> @<target>` and quoted values are honoured.
-        let plan =
-            parse("# @server api api\n# @reload dufs @api --wait --signal SIGUSR1 --timeout 30\n")
-                .unwrap();
-        let Step::Reload(step) = &plan.steps[0] else {
+        let plan = parse(
+            "# @server api api\n# @unit dufs @api --reload --wait --signal SIGUSR1 --timeout 30\n",
+        )
+        .unwrap();
+        let Step::Unit(UnitStep::Reload(step)) = &plan.steps[0] else {
             panic!("expected a reload step");
         };
         assert!(step.wait);
@@ -4386,32 +4781,35 @@ mod tests {
 
     #[test]
     fn a_backup_rejects_an_unsafe_service_name() {
-        let err = parse("# @server api api\n# @backup /etc/x @api --service 'a b'\n").unwrap_err();
+        let err =
+            parse("# @server api api\n# @recipe backup /etc/x @api --service 'a b'\n").unwrap_err();
         assert!(err.contains("unsafe service name"), "{err}");
     }
 
     #[test]
     fn a_backup_rejects_a_relative_snapshot_directory() {
-        let err = parse("# @server api api\n# @backup /etc/x @api --dir relative\n").unwrap_err();
+        let err =
+            parse("# @server api api\n# @recipe backup /etc/x @api --dir relative\n").unwrap_err();
         assert!(err.contains("must be absolute"), "{err}");
     }
 
     #[test]
     fn a_helper_rejects_a_relative_install_path() {
-        let err = parse("# @server api api\n# @helper @api --install-path relative/shellflow\n")
-            .unwrap_err();
+        let err =
+            parse("# @server api api\n# @recipe helper @api --install-path relative/shellflow\n")
+                .unwrap_err();
         assert!(err.contains("must be absolute"), "{err}");
     }
 
     #[test]
     fn a_timeout_of_zero_is_rejected() {
-        let err = parse("# @server api api\n# @service dufs @api --timeout 0\n").unwrap_err();
+        let err = parse("# @server api api\n# @unit dufs @api --timeout 0\n").unwrap_err();
         assert!(err.contains("greater than zero"), "{err}");
     }
 
     #[test]
     fn a_non_numeric_timeout_is_rejected() {
-        let err = parse("# @server api api\n# @service dufs @api --timeout soon\n").unwrap_err();
+        let err = parse("# @server api api\n# @unit dufs @api --timeout soon\n").unwrap_err();
         assert!(err.contains("invalid seconds"), "{err}");
     }
 
@@ -4483,13 +4881,13 @@ mod tests {
 
     #[test]
     fn a_status_class_is_accepted_and_a_broken_one_is_not() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @assert_health http://x/ @api --expect 2xx\n")?;
+        let plan = parse("# @server api api\n# @assert health http://x/ @api --expect 2xx\n")?;
         let step = as_assert(&plan.steps[0])?;
         let Assertion::Health { expect, .. } = &step.checks[0] else {
             return Err("not a health check".to_string());
         };
         assert_eq!(expect, &vec!["2xx".to_string()]);
-        let err = parse("# @server api api\n# @assert_health http://x/ @api --expect 2xxx\n")
+        let err = parse("# @server api api\n# @assert health http://x/ @api --expect 2xxx\n")
             .unwrap_err();
         assert!(err.contains("invalid status code"), "{err}");
         Ok(())
@@ -4532,12 +4930,12 @@ mod tests {
 
     #[test]
     fn inline_flag_values_support_dashed_values() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @service app @api --enable --timeout=60\n")?;
+        let plan = parse("# @server api api\n# @unit app @api --enable --timeout=60\n")?;
         match &plan.steps[0] {
-            Step::Service(s) => assert_eq!(s.timeout, Some(60)),
+            Step::Unit(UnitStep::Service(s)) => assert_eq!(s.timeout, Some(60)),
             other => return Err(format!("expected service step, got {other:?}")),
         }
-        let err = parse("# @server api api\n# @service app @api --enable=x\n").unwrap_err();
+        let err = parse("# @server api api\n# @unit app @api --enable=x\n").unwrap_err();
         assert!(err.contains("takes no value"), "{err}");
         Ok(())
     }
@@ -4545,9 +4943,9 @@ mod tests {
     #[test]
     fn a_value_flag_never_swallows_the_next_flag() {
         // `split_flags` must not consume a following `--flag` as the value:
-        // `# @backup /p @t --dir --seal` is a missing `--dir` value, not a
+        // `# @recipe backup /p @t --dir --seal` is a missing `--dir` value, not a
         // directory named `--seal`.
-        let err = parse("# @server api api\n# @backup /p @t --dir --seal\n").unwrap_err();
+        let err = parse("# @server api api\n# @recipe backup /p @t --dir --seal\n").unwrap_err();
         assert!(err.contains("`--dir` expects a value"), "{err}");
     }
 
@@ -4561,7 +4959,7 @@ mod tests {
     fn release_parses_repo_target_and_options() -> Result<(), String> {
         let plan = parse(
             "# @server api api\n\
-             # @release sigoden/dufs @api --installed-cmd /opt/dufs/bin/dufs --asset dufs-{tag}-x86_64-unknown-linux-musl.tar.gz --to /opt/dufs/bin\n",
+             # @recipe release sigoden/dufs @api --installed-cmd /opt/dufs/bin/dufs --asset dufs-{tag}-x86_64-unknown-linux-musl.tar.gz --to /opt/dufs/bin\n",
         )?;
         let step = as_release(&plan.steps[0])?;
         assert_eq!(step.repo, "sigoden/dufs");
@@ -4577,7 +4975,7 @@ mod tests {
     fn release_parses_a_vendor_download_host() -> Result<(), String> {
         let plan = parse(
             "# @server api api\n\
-             # @release o/r @api --installed-cmd x --asset y --to /tmp --base-url https://cdn.example.com/rel\n",
+             # @recipe release o/r @api --installed-cmd x --asset y --to /tmp --base-url https://cdn.example.com/rel\n",
         )?;
         let step = as_release(&plan.steps[0])?;
         assert_eq!(step.base_url.as_deref(), Some("https://cdn.example.com/rel"));
@@ -4587,7 +4985,7 @@ mod tests {
     #[test]
     fn release_rejects_a_non_http_base_url() {
         let err = parse(
-            "# @server api api\n# @release o/r @api --installed-cmd x --asset y --to /tmp --base-url ftp://x\n",
+            "# @server api api\n# @recipe release o/r @api --installed-cmd x --asset y --to /tmp --base-url ftp://x\n",
         )
         .unwrap_err();
         assert!(err.contains("http"), "{err}");
@@ -4596,7 +4994,7 @@ mod tests {
     #[test]
     fn release_rejects_a_non_repo_first_arg() {
         let err = parse(
-            "# @server api api\n# @release not-a-repo @api --installed-cmd x --asset y --to /tmp\n",
+            "# @server api api\n# @recipe release not-a-repo @api --installed-cmd x --asset y --to /tmp\n",
         )
         .unwrap_err();
         assert!(err.contains("owner/name"), "{err}");
@@ -4609,7 +5007,7 @@ mod tests {
         // check — whitespace splits it into extra positionals.
         for repo in ["/or", "/o/r", "o/r/extra"] {
             let err = parse(&format!(
-                "# @server api api\n# @release {repo} @api --installed-cmd x --asset y --to /tmp\n"
+                "# @server api api\n# @recipe release {repo} @api --installed-cmd x --asset y --to /tmp\n"
             ))
             .unwrap_err();
             assert!(err.contains("owner/name") || err.contains("expected"), "{repo}: {err}");
@@ -4618,8 +5016,8 @@ mod tests {
 
     #[test]
     fn release_requires_all_options() {
-        let err =
-            parse("# @server api api\n# @release o/r @api --asset y --to /tmp\n").unwrap_err();
+        let err = parse("# @server api api\n# @recipe release o/r @api --asset y --to /tmp\n")
+            .unwrap_err();
         assert!(err.contains("--installed-cmd"), "{err}");
     }
 
@@ -4627,7 +5025,7 @@ mod tests {
     fn build_rejects_a_branch_instead_of_a_commit_id() {
         let err = parse(
             "# @server api api\n\
-             # @build https://github.com/x/y.git @api --ref main --build cargo --artifacts a --install-dirs /opt/x\n",
+             # @recipe build https://github.com/x/y.git @api --ref main --build cargo --artifacts a --install-dirs /opt/x\n",
         )
         .unwrap_err();
         assert!(err.contains("commit id"), "{err}");
@@ -4637,7 +5035,7 @@ mod tests {
     fn build_parses_manifest_fields() -> Result<(), String> {
         let plan = parse(
             "# @server api api\n\
-             # @build https://github.com/x/y.git @api --ref abc123 --build cargo --artifacts target/release/app --install-dirs /opt/app/bin --units app.service --version-flag=--version --min-free-gb 20\n",
+             # @recipe build https://github.com/x/y.git @api --ref abc123 --build cargo --artifacts target/release/app --install-dirs /opt/app/bin --units app.service --version-flag=--version --min-free-gb 20\n",
         )?;
         let step = as_build(&plan.steps[0])?;
         assert_eq!(step.repo, "https://github.com/x/y.git");
@@ -4656,7 +5054,7 @@ mod tests {
     fn build_accepts_an_absolute_workdir() -> Result<(), String> {
         let plan = parse(
             "# @server api api\n\
-             # @build https://github.com/x/y.git @api --ref r --allow-branch --build b --artifacts a --install-dirs /opt/a --workdir /home/u/src/x\n",
+             # @recipe build https://github.com/x/y.git @api --ref r --allow-branch --build b --artifacts a --install-dirs /opt/a --workdir /home/u/src/x\n",
         )?;
         let step = as_build(&plan.steps[0])?;
         assert_eq!(step.workdir.as_deref(), Some("/home/u/src/x"));
@@ -4666,7 +5064,7 @@ mod tests {
     #[test]
     fn build_rejects_a_relative_workdir() {
         let err = parse(
-            "# @server api api\n# @build https://github.com/x/y.git @api --ref r --allow-branch --build b --artifacts a --install-dirs /opt/a --workdir rel/path\n",
+            "# @server api api\n# @recipe build https://github.com/x/y.git @api --ref r --allow-branch --build b --artifacts a --install-dirs /opt/a --workdir rel/path\n",
         )
         .unwrap_err();
         assert!(err.contains("absolute"), "{err}");
@@ -4676,7 +5074,7 @@ mod tests {
     fn build_rejects_a_relative_install_dir() {
         let err = parse(
             "# @server api api\n\
-             # @build https://github.com/x/y.git @api --ref r --allow-branch --build b --artifacts a --install-dirs rel/path\n",
+             # @recipe build https://github.com/x/y.git @api --ref r --allow-branch --build b --artifacts a --install-dirs rel/path\n",
         )
         .unwrap_err();
         assert!(err.contains("absolute"), "{err}");
@@ -4686,7 +5084,7 @@ mod tests {
     fn build_parses_an_optional_prep_command() -> Result<(), String> {
         let plan = parse(
             "# @server api api\n\
-             # @build https://github.com/x/y.git @api --ref r --allow-branch --build b --artifacts a --install-dirs /opt/a --prep 'git submodule update --init'\n",
+             # @recipe build https://github.com/x/y.git @api --ref r --allow-branch --build b --artifacts a --install-dirs /opt/a --prep 'git submodule update --init'\n",
         )?;
         let step = as_build(&plan.steps[0])?;
         assert_eq!(step.prep_cmd.as_deref(), Some("git submodule update --init"));
@@ -4695,7 +5093,7 @@ mod tests {
 
     #[test]
     fn toolchain_parses_tool_list_and_target() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @toolchain rustup,cargo,uv @api\n")?;
+        let plan = parse("# @server api api\n# @recipe toolchain rustup,cargo,uv @api\n")?;
         let step = as_toolchain(&plan.steps[0])?;
         assert_eq!(step.tools, vec!["rustup", "cargo", "uv"]);
         assert_eq!(step.target.text, "api");
@@ -4704,13 +5102,13 @@ mod tests {
 
     #[test]
     fn toolchain_rejects_unknown_tools() {
-        let err = parse("# @server api api\n# @toolchain rustup,brew @api\n").unwrap_err();
+        let err = parse("# @server api api\n# @recipe toolchain rustup,brew @api\n").unwrap_err();
         assert!(err.contains("unknown tool `brew`"), "{err}");
     }
 
     #[test]
     fn toolchain_deduplicates_tools() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @toolchain uv,uv @api\n")?;
+        let plan = parse("# @server api api\n# @recipe toolchain uv,uv @api\n")?;
         let step = as_toolchain(&plan.steps[0])?;
         assert_eq!(step.tools, vec!["uv".to_string()]);
         Ok(())
@@ -4718,8 +5116,9 @@ mod tests {
 
     #[test]
     fn image_parses_images_and_prune() -> Result<(), String> {
-        let plan =
-            parse("# @server api api\n# @image searxng:latest rsshub:latest @api --prune\n")?;
+        let plan = parse(
+            "# @server api api\n# @recipe image searxng:latest rsshub:latest @api --prune\n",
+        )?;
         let step = as_image(&plan.steps[0])?;
         assert_eq!(step.images, vec!["searxng:latest", "rsshub:latest"]);
         assert!(step.prune);
@@ -4728,13 +5127,13 @@ mod tests {
 
     #[test]
     fn image_requires_an_image() {
-        let err = parse("# @server api api\n# @image @api\n").unwrap_err();
+        let err = parse("# @server api api\n# @recipe image @api\n").unwrap_err();
         assert!(err.contains("missing image"), "{err}");
     }
 
     #[test]
     fn assert_enabled_parses_unit_state_and_target() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @assert_enabled smg disabled @api\n")?;
+        let plan = parse("# @server api api\n# @assert enabled smg disabled @api\n")?;
         let step = as_assert(&plan.steps[0])?;
         assert_eq!(
             step.checks,
@@ -4748,13 +5147,13 @@ mod tests {
 
     #[test]
     fn assert_enabled_rejects_unknown_states() {
-        let err = parse("# @server api api\n# @assert_enabled smg off @api\n").unwrap_err();
+        let err = parse("# @server api api\n# @assert enabled smg off @api\n").unwrap_err();
         assert!(err.contains("invalid state"), "{err}");
     }
 
     #[test]
     fn assert_port_free_parses_ports_and_target() -> Result<(), String> {
-        let plan = parse("# @server api api\n# @assert_port_free 3000,3001 @api\n")?;
+        let plan = parse("# @server api api\n# @assert port-free 3000,3001 @api\n")?;
         let step = as_assert(&plan.steps[0])?;
         assert_eq!(step.checks, vec![Assertion::PortFree { ports: vec![3000, 3001] }]);
         Ok(())
@@ -4762,7 +5161,7 @@ mod tests {
 
     #[test]
     fn assert_port_free_rejects_port_zero() {
-        let err = parse("# @server api api\n# @assert_port_free 0 @api\n").unwrap_err();
+        let err = parse("# @server api api\n# @assert port-free 0 @api\n").unwrap_err();
         assert!(err.contains("port 0"), "{err}");
     }
 
@@ -4771,9 +5170,9 @@ mod tests {
         let plan = parse(
             "# @server api api\n\
              # @name rel\n\
-             # @release o/r @api --installed-cmd x --asset y --to /tmp\n\
+             # @recipe release o/r @api --installed-cmd x --asset y --to /tmp\n\
              # @name b\n\
-             # @build https://github.com/x/y.git @api --ref r --allow-branch --build b --artifacts a --install-dirs /opt/a\n",
+             # @recipe build https://github.com/x/y.git @api --ref r --allow-branch --build b --artifacts a --install-dirs /opt/a\n",
         )?;
         assert_eq!(plan.steps[0].name(), Some("rel"));
         assert_eq!(plan.steps[0].kind(), "release");

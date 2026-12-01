@@ -1,5 +1,5 @@
-//! The target-side host steps: `@service`, `@install`, `@backup`, `@credstore`,
-//! `@unit_inventory`, and `@helper`.
+//! The target-side host steps: `@unit`, `@install`, `@recipe backup`, `@recipe credstore`,
+//! and `@recipe helper`.
 //!
 //! Every one of them costs **one** SSH round trip per host: the work happens
 //! on the target, in the target-side helper, and the controller only reads
@@ -50,7 +50,7 @@ fn helper_command(verb: &str, args: &[String], fallback: &str) -> String {
 fn needs_helper(verb: &str) -> String {
     format!(
         "echo 'the target-side shellflow helper is required for `{verb}`: install it first with \
-         `@helper`' >&2; exit 1"
+         `@recipe helper`' >&2; exit 1"
     )
 }
 
@@ -271,7 +271,7 @@ pub(super) async fn run_target_command(
 
 // === the individual verbs ===
 
-/// The lifecycle actions a `@service` step asks for.
+/// The lifecycle actions a `@unit` step asks for.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct ServiceActions {
     /// Enable the unit at boot.
@@ -288,7 +288,7 @@ pub(super) struct ServiceActions {
     pub force_start: bool,
 }
 
-/// The remote command for `@service`.
+/// The remote command for `@unit`.
 pub(super) fn service_command(unit: &str, actions: ServiceActions, timeout: u64) -> String {
     let mut args = vec![unit.to_string()];
     if actions.enable {
@@ -325,7 +325,7 @@ pub(super) fn service_command(unit: &str, actions: ServiceActions, timeout: u64)
     helper_command("service", &args, &fallback)
 }
 
-/// The inline fallback for `@service`, for a host that has never seen this
+/// The inline fallback for `@unit`, for a host that has never seen this
 /// shellflow.
 ///
 /// The rules are the ones the helper implements: the unit is verified before
@@ -422,7 +422,7 @@ fn install_fallback(src: &str, dst: &str, mode: Option<u32>, owner: Option<&str>
     )
 }
 
-/// The remote command for `@backup`.
+/// The remote command for `@recipe backup`.
 pub(super) fn backup_command(
     paths: &[String],
     service: Option<&str>,
@@ -449,7 +449,7 @@ pub(super) fn backup_command(
     helper_command("backup", &args, &needs_helper("backup"))
 }
 
-/// The remote command for `@credstore`.
+/// The remote command for `@recipe credstore`.
 pub(super) fn credstore_command(service: &str, require: &[String]) -> String {
     let mut args = vec![service.to_string()];
     if !require.is_empty() {
@@ -457,11 +457,6 @@ pub(super) fn credstore_command(service: &str, require: &[String]) -> String {
         args.push(require.join(","));
     }
     helper_command("credstore", &args, &needs_helper("credstore"))
-}
-
-/// The remote command for `@unit_inventory`.
-pub(super) fn unit_inventory_command() -> String {
-    helper_command("inventory", &[], &needs_helper("unit_inventory"))
 }
 
 // === the helper bootstrap ===
@@ -803,7 +798,7 @@ fn resolve_helper_source(step: &shellflow_core::HelperStep) -> eyre::Result<Path
     let candidate =
         step.source.clone().or_else(|| std::env::var("SHELLFLOW_SRC").ok()).ok_or_else(|| {
             eyre::eyre!(
-                "the helper source is unknown: pass `--source <dir>` to `@helper`, or export \
+                "the helper source is unknown: pass `--source <dir>` to `@recipe helper`, or export \
                  SHELLFLOW_SRC"
             )
         })?;
@@ -928,7 +923,6 @@ mod tests {
     use super::{
         ServiceActions, backup_command, credstore_command, helper_install_command, install_command,
         install_fallback, service_command, service_fallback, source_revision,
-        unit_inventory_command,
     };
 
     #[test]
@@ -1027,12 +1021,6 @@ mod tests {
         let cmd = credstore_command("dufs", &["TOKEN".to_string(), "API_KEY".to_string()]);
         assert!(cmd.contains("--require"), "{cmd}");
         assert!(cmd.contains("TOKEN,API_KEY"), "{cmd}");
-    }
-
-    #[test]
-    fn an_inventory_command_needs_the_helper() {
-        let cmd = unit_inventory_command();
-        assert!(cmd.contains("/usr/local/bin/shellflow host inventory"), "{cmd}");
     }
 
     #[test]

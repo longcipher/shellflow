@@ -76,7 +76,7 @@ if [[ " $*" == *'$SHELL'* && " $*" == *'$PATH'* ]]; then
   esac
 fi
 
-# The `@wait_active` poll: `systemctl is-active` exits 0 only for an active
+# The `@unit` with `--wait-active` poll: `systemctl is-active` exits 0 only for an active
 # unit, so the exit status is the verdict.
 if [[ " $*" == *"systemctl is-active"* ]]; then
   case "$host" in

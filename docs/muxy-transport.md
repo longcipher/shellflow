@@ -563,7 +563,7 @@ Three places spawn `ssh` themselves (and `@copy` uses `rsync`/`scp`, which stays
 | Site | What it runs |
 |---|---|
 | `executor/remote.rs::run_remote_host` | a remote block (env + guard + script) |
-| `executor/host.rs::run_target_command` | `@assert`, `@install`, `@service`, `@backup`, … |
+| `executor/host.rs::run_target_command` | `@assert`, `@install`, `@unit`, `@recipe`, … |
 | `remote.rs::run_reload_step`, `run_wait_step` | daemon-reload and service waits |
 | `executor/copy.rs` | `rsync`/`scp` (stays) |
 
@@ -619,9 +619,9 @@ playbook does not spawn twenty short-lived terminals for its asserts:
 | Step | `auto` | Why |
 |---|---|---|
 | `@remote` | muxy | the long ones; the whole point |
-| `@service`, `@wait` | muxy | a readiness wait is exactly a long command |
-| `@backup`, `@helper` | muxy | builds and dumps run for minutes |
-| `@assert`, `@install`, `@credstore`, `@unit_inventory` | ssh | seconds; a session each would flood the operator's terminal list for no gain |
+| `@unit` | muxy | lifecycle and readiness waits are long commands |
+| `@recipe backup`, `@recipe helper` | muxy | builds and dumps run for minutes |
+| `@assert`, `@install`, `@recipe credstore` | ssh | seconds; a session each would flood the operator's terminal list for no gain |
 | `@copy` | ssh + `rsync` | no delta/exclude/`--delete` in muxy |
 | `--check` (`bash -n -s`) | `exec` on muxy hosts, else `ssh` | needs stdin; no PTY, no session |
 | `--dry-run` | no execution | unchanged |

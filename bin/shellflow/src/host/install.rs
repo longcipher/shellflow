@@ -85,7 +85,7 @@ fn expected_digest(args: &HostAssertDigestArgs) -> Result<Option<String>, HostEr
 /// Compare a file's digest with the expectation.
 ///
 /// `None` means no expectation was given: the assertion then **reports** the
-/// digest instead of gating on it, which is what makes `@assert_digest` usable
+/// digest instead of gating on it, which is what makes `@assert digest` usable
 /// as a deployment record as well as a gate.
 fn digest_verdict(path: &str, expected: Option<&str>, actual: &str) -> Result<(), HostError> {
     match expected {

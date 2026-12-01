@@ -70,7 +70,7 @@ pub fn is_valid_var_name(name: &str) -> bool {
 
 /// True for a systemd unit name that is safe to interpolate into a command.
 ///
-/// The parser validates `@assert`/`@service` units with it, and the target-side
+/// The parser validates `@assert`/`@unit` units with it, and the target-side
 /// helpers (`host`, `systemd`) re-check what they are handed before shelling
 /// out. It used to exist three times — `is_safe_unit` in the grammar,
 /// `validate_unit` in each helper module — so a rule change (or a missed one)

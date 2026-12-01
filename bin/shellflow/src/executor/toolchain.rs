@@ -1,4 +1,4 @@
-//! The `@toolchain` step: update language toolchains on the target.
+//! The `@recipe toolchain` step: update language toolchains on the target.
 //!
 //! The dozen `command -v X || skip; update X` wrappers in every fleet-wide
 //! update playbook, as data. Each named tool updates through its own
@@ -12,7 +12,7 @@
 
 use crate::executor::quote;
 
-/// The remote command for `@toolchain`.
+/// The remote command for `@recipe toolchain`.
 ///
 /// Every tool is optional: a missing binary reports SKIP, a failed update
 /// reports FAIL, and any FAIL fails the step. The per-tool update bodies

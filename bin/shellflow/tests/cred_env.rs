@@ -381,7 +381,8 @@ fn encrypted_env(name: &str, plaintext: &str) -> TestResult<(PathBuf, PathBuf, S
 
 #[test]
 fn template_check_passes_when_env_covers_template() -> TestResult<()> {
-    let (key, env_age, _) = encrypted_env("ok", "ZENOH_USER=u\nZENOH_LISTEN=tcp/doc.example.com:7447\n")?;
+    let (key, env_age, _) =
+        encrypted_env("ok", "ZENOH_USER=u\nZENOH_LISTEN=tcp/doc.example.com:7447\n")?;
     let tmpl = env_age.parent().expect("parent").join("svc.json5.tmpl");
     fs::write(&tmpl, "user: \"${ZENOH_USER}\"\nlisten: [\"${ZENOH_LISTEN}\"]\n")
         .map_err(|e| e.to_string())?;

@@ -1,4 +1,4 @@
-//! The `@release` step: track a GitHub release and install on drift.
+//! The `@recipe release` step: track a GitHub release and install on drift.
 //!
 //! Replaces the hand-written version-compare blocks (`--version` output vs
 //! the `releases/latest` redirect) that every binary-from-release service
@@ -8,7 +8,7 @@
 
 use crate::executor::quote;
 
-/// The remote command for `@release`.
+/// The remote command for `@recipe release`.
 ///
 /// The script is pure shell (no helper verb): it resolves, compares,
 /// downloads, extracts, and atomically installs. The asset pattern supports

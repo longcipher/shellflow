@@ -145,6 +145,62 @@ pub struct CopyEntry {
     pub dst: String,
 }
 
+/// A local or remote Bash execution step.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExecStep {
+    /// Lines run on the controller.
+    Local(LocalStep),
+    /// Lines stream to the target hosts.
+    Remote(RemoteStep),
+}
+
+impl ExecStep {
+    /// The step's display name.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Local(step) => step.name.as_deref(),
+            Self::Remote(step) => step.name.as_deref(),
+        }
+    }
+
+    /// The stable `--only`/`--skip` name.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Local(_) => "local",
+            Self::Remote(_) => "remote",
+        }
+    }
+
+    /// The target, if this is a remote step.
+    #[must_use]
+    pub const fn target(&self) -> Option<&Target> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote(step) => Some(&step.target),
+        }
+    }
+
+    /// The guard command, if set.
+    #[must_use]
+    pub fn guard(&self) -> Option<&str> {
+        match self {
+            Self::Local(step) => step.guard.as_deref(),
+            Self::Remote(step) => step.guard.as_deref(),
+        }
+    }
+
+    /// The per-step timeout.
+    #[must_use]
+    pub const fn timeout(&self) -> Option<u64> {
+        match self {
+            Self::Local(step) => step.timeout,
+            Self::Remote(step) => step.timeout,
+        }
+    }
+}
+
 /// A local-to-remote file sync step.
 ///
 /// A step may carry **several** entries: consecutive `@copy` directives
@@ -177,7 +233,7 @@ pub struct CopyStep {
     pub env: Arc<Vec<EnvEntry>>,
 }
 
-/// A wait-for-active step (`@wait_active`): poll `systemctl is-active`
+/// A wait-for-active step (`@unit` with `--wait-active`): poll `systemctl is-active`
 /// until the unit reports active or the budget expires. Replaces the
 /// hand-rolled `for/sleep/ss` poll loops that differ in every playbook
 /// (and have shipped with wrong ports).
@@ -215,7 +271,7 @@ pub struct ReloadStep {
 /// The `ActiveState` a `@assert` may require.
 ///
 /// A closed set rather than a free string: `@assert foo active` and
-/// `@assert_enabled foo enabled` used to validate their state with different
+/// `@assert enabled foo enabled` used to validate their state with different
 /// strengths (`[A-Za-z0-9-]` on one path, four legal values on the other), so
 /// `# @assert foo banana` parsed and then failed on the target instead of at
 /// parse time. Only the steady states `systemctl is-active` reports for a
@@ -275,7 +331,7 @@ impl ActiveState {
     }
 }
 
-/// The enablement a `@assert_enabled` may require.
+/// The enablement a `@assert enabled` may require.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum EnabledState {
@@ -412,7 +468,7 @@ pub enum Assertion {
     },
 }
 
-/// A systemd unit lifecycle step (`@service`).
+/// A systemd unit lifecycle step (`@unit`).
 ///
 /// The step owns the whole sequence a deploy playbook used to spell out in
 /// shell — verify the unit, reload the manager, enable it, restart it, wait
@@ -445,6 +501,59 @@ pub struct ServiceStep {
     pub timeout: Option<u64>,
 }
 
+/// The systemd lifecycle operations selected by `@unit`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UnitStep {
+    /// Wait for `ActiveState=active`.
+    Wait(WaitStep),
+    /// Graceful reload through `ExecReload=` or an explicit signal.
+    Reload(ReloadStep),
+    /// Verify / enable / restart / reload / wait through the service verb.
+    Service(ServiceStep),
+}
+
+impl UnitStep {
+    /// The unit operation's display name.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Wait(step) => step.name.as_deref(),
+            Self::Reload(step) => step.name.as_deref(),
+            Self::Service(step) => step.name.as_deref(),
+        }
+    }
+
+    /// The stable `--only`/`--skip` name.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Wait(_) => "wait_active",
+            Self::Reload(_) => "reload",
+            Self::Service(_) => "service",
+        }
+    }
+
+    /// The target host.
+    #[must_use]
+    pub const fn target(&self) -> &Target {
+        match self {
+            Self::Wait(step) => &step.target,
+            Self::Reload(step) => &step.target,
+            Self::Service(step) => &step.target,
+        }
+    }
+
+    /// The per-step timeout.
+    #[must_use]
+    pub const fn timeout(&self) -> Option<u64> {
+        match self {
+            Self::Wait(step) => step.timeout,
+            Self::Reload(step) => step.timeout,
+            Self::Service(step) => step.timeout,
+        }
+    }
+}
+
 /// An atomic file install on the target (`@install`).
 ///
 /// The install writes to a temporary file **in the destination directory**
@@ -471,7 +580,54 @@ pub struct InstallStep {
     pub timeout: Option<u64>,
 }
 
-/// A backup snapshot step (`@backup`).
+/// A file transfer or atomic install step.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TransferStep {
+    /// Copy a local path to the target.
+    Copy(CopyStep),
+    /// Install an existing target file atomically.
+    Install(InstallStep),
+}
+
+impl TransferStep {
+    /// The step's display name.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Copy(step) => step.name.as_deref(),
+            Self::Install(step) => step.name.as_deref(),
+        }
+    }
+
+    /// The stable `--only`/`--skip` name.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Copy(_) => "copy",
+            Self::Install(_) => "install",
+        }
+    }
+
+    /// The target host.
+    #[must_use]
+    pub const fn target(&self) -> &Target {
+        match self {
+            Self::Copy(step) => &step.target,
+            Self::Install(step) => &step.target,
+        }
+    }
+
+    /// The per-step timeout.
+    #[must_use]
+    pub const fn timeout(&self) -> Option<u64> {
+        match self {
+            Self::Copy(step) => step.timeout,
+            Self::Install(step) => step.timeout,
+        }
+    }
+}
+
+/// A backup snapshot step (`@recipe backup`).
 ///
 /// The step keeps the rollback copy **and** the retention rule in one place,
 /// and it asserts on the files it wrote itself rather than re-globbing the
@@ -496,7 +652,7 @@ pub struct BackupStep {
     pub timeout: Option<u64>,
 }
 
-/// A credential-store step (`@credstore`).
+/// A credential-store step (`@recipe credstore`).
 ///
 /// Seals the service's credential store and checks it against the keys the
 /// unit actually declares, so a mismatch is a deployment-time failure with a
@@ -516,22 +672,7 @@ pub struct CredstoreStep {
     pub timeout: Option<u64>,
 }
 
-/// A unit inventory report (`@unit_inventory`).
-///
-/// Lists the units installed on the target and compares them with the units
-/// the repository manages. It is a **report**, not a gate: a pre-existing
-/// finding must never block an unrelated deploy.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct UnitInventoryStep {
-    /// Optional label from `@name`.
-    pub name: Option<String>,
-    /// Target server/group/spec.
-    pub target: Target,
-    /// Optional per-step timeout in seconds from `@timeout`.
-    pub timeout: Option<u64>,
-}
-
-/// A target-helper build and install step (`@helper`).
+/// A target-helper build and install step (`@recipe helper`).
 ///
 /// The helper is the target-side `shellflow` binary every other primitive
 /// delegates to. Building it on the controller and shipping it is a repeated,
@@ -554,7 +695,7 @@ pub struct HelperStep {
     pub timeout: Option<u64>,
 }
 
-/// A GitHub-release tracking step (`@release`).
+/// A GitHub-release tracking step (`@recipe release`).
 ///
 /// Replaces the hand-written version-compare blocks (`--version` output vs
 /// the `releases/latest` redirect) that every binary-from-release service
@@ -587,7 +728,7 @@ pub struct ReleaseStep {
     pub timeout: Option<u64>,
 }
 
-/// A source-build step (`@build`).
+/// A source-build step (`@recipe build`).
 ///
 /// The native-build half of the binary catalog: check out the pinned ref,
 /// build on the target (native glibc, no cross), probe the fresh binary,
@@ -636,7 +777,7 @@ pub struct BuildStep {
     pub timeout: Option<u64>,
 }
 
-/// A language-toolchain update step (`@toolchain`).
+/// A language-toolchain update step (`@recipe toolchain`).
 ///
 /// The dozen `command -v X || skip; update X` wrappers in every fleet-wide
 /// update playbook, as data: each named tool updates through its own
@@ -655,7 +796,7 @@ pub struct ToolchainStep {
     pub timeout: Option<u64>,
 }
 
-/// A container-image update step (`@image`).
+/// A container-image update step (`@recipe image`).
 ///
 /// Pulls each image, compares the digest before and after, and reports
 /// which images actually moved — the pull/compare/prune loop every
@@ -672,6 +813,86 @@ pub struct ImageStep {
     pub prune: bool,
     /// Optional per-step timeout in seconds from `@timeout`.
     pub timeout: Option<u64>,
+}
+
+/// A built-in high-level workflow recipe.
+///
+/// Recipes keep the DSL surface small while preserving the tested executor
+/// behavior and argument validation of each workflow.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Recipe {
+    /// Snapshot files for rollback (`@recipe backup`).
+    Backup(BackupStep),
+    /// Seal and verify a credential store (`@recipe credstore`).
+    Credstore(CredstoreStep),
+    /// Build and install the target-side helper (`@recipe helper`).
+    Helper(HelperStep),
+    /// Track and install a GitHub release (`@recipe release`).
+    Release(ReleaseStep),
+    /// Build a pinned ref from source (`@recipe build`).
+    Build(BuildStep),
+    /// Update language toolchains (`@recipe toolchain`).
+    Toolchain(ToolchainStep),
+    /// Pull container images (`@recipe image`).
+    Image(ImageStep),
+}
+
+impl Recipe {
+    /// The recipe's display name, if `@name` was set.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Backup(step) => step.name.as_deref(),
+            Self::Credstore(step) => step.name.as_deref(),
+            Self::Helper(step) => step.name.as_deref(),
+            Self::Release(step) => step.name.as_deref(),
+            Self::Build(step) => step.name.as_deref(),
+            Self::Toolchain(step) => step.name.as_deref(),
+            Self::Image(step) => step.name.as_deref(),
+        }
+    }
+
+    /// The recipe kind as the stable `--only`/`--skip` name.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Backup(_) => "backup",
+            Self::Credstore(_) => "credstore",
+            Self::Helper(_) => "helper",
+            Self::Release(_) => "release",
+            Self::Build(_) => "build",
+            Self::Toolchain(_) => "toolchain",
+            Self::Image(_) => "image",
+        }
+    }
+
+    /// The recipe's target.
+    #[must_use]
+    pub const fn target(&self) -> &Target {
+        match self {
+            Self::Backup(step) => &step.target,
+            Self::Credstore(step) => &step.target,
+            Self::Helper(step) => &step.target,
+            Self::Release(step) => &step.target,
+            Self::Build(step) => &step.target,
+            Self::Toolchain(step) => &step.target,
+            Self::Image(step) => &step.target,
+        }
+    }
+
+    /// The recipe's per-step timeout.
+    #[must_use]
+    pub const fn timeout(&self) -> Option<u64> {
+        match self {
+            Self::Backup(step) => step.timeout,
+            Self::Credstore(step) => step.timeout,
+            Self::Helper(step) => step.timeout,
+            Self::Release(step) => step.timeout,
+            Self::Build(step) => step.timeout,
+            Self::Toolchain(step) => step.timeout,
+            Self::Image(step) => step.timeout,
+        }
+    }
 }
 
 /// A step that asserts conditions on the target hosts.
@@ -698,38 +919,16 @@ pub struct AssertStep {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Step {
-    /// Execute Bash locally.
-    Local(LocalStep),
-    /// Stream Bash to remote hosts.
-    Remote(RemoteStep),
-    /// Sync a file/dir to remote hosts with rsync.
-    Copy(CopyStep),
-    /// Wait for a systemd unit to report active.
-    Wait(WaitStep),
-    /// Reload a systemd unit gracefully.
-    Reload(ReloadStep),
+    /// Execute Bash locally or stream it to targets.
+    Exec(ExecStep),
+    /// A systemd lifecycle operation.
+    Unit(UnitStep),
     /// Assert conditions on the target hosts.
     Assert(AssertStep),
-    /// Drive a systemd unit's lifecycle.
-    Service(ServiceStep),
-    /// Install a file on the target atomically.
-    Install(InstallStep),
-    /// Snapshot files on the target for rollback.
-    Backup(BackupStep),
-    /// Seal and verify a service's credential store.
-    Credstore(CredstoreStep),
-    /// Report the units installed on the target.
-    UnitInventory(UnitInventoryStep),
-    /// Build and install the target-side helper.
-    Helper(HelperStep),
-    /// Track a GitHub release and download the asset on drift.
-    Release(ReleaseStep),
-    /// Build a pinned ref from source on the target.
-    Build(BuildStep),
-    /// Update language toolchains on the target.
-    Toolchain(ToolchainStep),
-    /// Pull container images and report digest drift.
-    Image(ImageStep),
+    /// Copy a file or install one on the target.
+    Transfer(TransferStep),
+    /// A built-in high-level workflow recipe.
+    Recipe(Recipe),
 }
 
 impl Step {
@@ -737,77 +936,45 @@ impl Step {
     #[must_use]
     pub fn name(&self) -> Option<&str> {
         match self {
-            Self::Local(s) => s.name.as_deref(),
-            Self::Remote(s) => s.name.as_deref(),
-            Self::Copy(s) => s.name.as_deref(),
-            Self::Wait(s) => s.name.as_deref(),
-            Self::Reload(s) => s.name.as_deref(),
+            Self::Exec(exec) => exec.name(),
+            Self::Unit(unit) => unit.name(),
             Self::Assert(s) => s.name.as_deref(),
-            Self::Service(s) => s.name.as_deref(),
-            Self::Install(s) => s.name.as_deref(),
-            Self::Backup(s) => s.name.as_deref(),
-            Self::Credstore(s) => s.name.as_deref(),
-            Self::UnitInventory(s) => s.name.as_deref(),
-            Self::Helper(s) => s.name.as_deref(),
-            Self::Release(s) => s.name.as_deref(),
-            Self::Build(s) => s.name.as_deref(),
-            Self::Toolchain(s) => s.name.as_deref(),
-            Self::Image(s) => s.name.as_deref(),
+            Self::Transfer(transfer) => transfer.name(),
+            Self::Recipe(recipe) => recipe.name(),
         }
     }
 
-    /// The step kind as a short stable string (`local` | `remote` | `copy` |
-    /// `wait_active`).
+    /// The step kind as a short stable string used by `--only`/`--skip`
+    /// (`local`, `remote`, `copy`, `install`, `wait_active`, `reload`,
+    /// `service`, `assert`, or a recipe name).
     #[must_use]
     pub const fn kind(&self) -> &'static str {
         match self {
-            Self::Local(_) => "local",
-            Self::Remote(_) => "remote",
-            Self::Copy(_) => "copy",
-            Self::Wait(_) => "wait_active",
-            Self::Reload(_) => "reload",
+            Self::Exec(exec) => exec.kind(),
+            Self::Unit(unit) => unit.kind(),
             Self::Assert(_) => "assert",
-            Self::Service(_) => "service",
-            Self::Install(_) => "install",
-            Self::Backup(_) => "backup",
-            Self::Credstore(_) => "credstore",
-            Self::UnitInventory(_) => "unit_inventory",
-            Self::Helper(_) => "helper",
-            Self::Release(_) => "release",
-            Self::Build(_) => "build",
-            Self::Toolchain(_) => "toolchain",
-            Self::Image(_) => "image",
+            Self::Transfer(transfer) => transfer.kind(),
+            Self::Recipe(recipe) => recipe.kind(),
         }
     }
 
     /// The target of the steps that run against hosts.
     ///
     /// Consumers that need the target itself (to resolve hosts, to key a
-    /// per-host secret file) use this instead of matching all sixteen
-    /// variants, so a new step variant does not fan out into six matches.
+    /// per-host secret file) use this instead of matching every
+    /// variant, so a new step variant does not fan out into six matches.
     #[must_use]
     pub const fn target(&self) -> Option<&Target> {
         match self {
-            Self::Local(_) => None,
-            Self::Remote(s) => Some(&s.target),
-            Self::Copy(s) => Some(&s.target),
-            Self::Wait(s) => Some(&s.target),
-            Self::Reload(s) => Some(&s.target),
+            Self::Exec(exec) => exec.target(),
+            Self::Unit(unit) => Some(unit.target()),
             Self::Assert(s) => Some(&s.target),
-            Self::Service(s) => Some(&s.target),
-            Self::Install(s) => Some(&s.target),
-            Self::Backup(s) => Some(&s.target),
-            Self::Credstore(s) => Some(&s.target),
-            Self::UnitInventory(s) => Some(&s.target),
-            Self::Helper(s) => Some(&s.target),
-            Self::Release(s) => Some(&s.target),
-            Self::Build(s) => Some(&s.target),
-            Self::Toolchain(s) => Some(&s.target),
-            Self::Image(s) => Some(&s.target),
+            Self::Transfer(transfer) => Some(transfer.target()),
+            Self::Recipe(recipe) => Some(recipe.target()),
         }
     }
 
-    /// The target text, for remote and copy steps.
+    /// The target text, for steps that run against a host.
     #[must_use]
     pub fn target_text(&self) -> Option<&str> {
         self.target().map(|target| target.text.as_str())
@@ -817,22 +984,8 @@ impl Step {
     #[must_use]
     pub fn guard(&self) -> Option<&str> {
         match self {
-            Self::Local(s) => s.guard.as_deref(),
-            Self::Remote(s) => s.guard.as_deref(),
-            Self::Copy(_) |
-            Self::Wait(_) |
-            Self::Reload(_) |
-            Self::Assert(_) |
-            Self::Service(_) |
-            Self::Install(_) |
-            Self::Backup(_) |
-            Self::Credstore(_) |
-            Self::UnitInventory(_) |
-            Self::Helper(_) |
-            Self::Release(_) |
-            Self::Build(_) |
-            Self::Toolchain(_) |
-            Self::Image(_) => None,
+            Self::Exec(exec) => exec.guard(),
+            Self::Unit(_) | Self::Assert(_) | Self::Transfer(_) | Self::Recipe(_) => None,
         }
     }
 
@@ -840,22 +993,11 @@ impl Step {
     #[must_use]
     pub const fn timeout(&self) -> Option<u64> {
         match self {
-            Self::Local(s) => s.timeout,
-            Self::Remote(s) => s.timeout,
-            Self::Copy(s) => s.timeout,
-            Self::Wait(s) => s.timeout,
-            Self::Reload(s) => s.timeout,
+            Self::Exec(exec) => exec.timeout(),
+            Self::Unit(unit) => unit.timeout(),
             Self::Assert(s) => s.timeout,
-            Self::Service(s) => s.timeout,
-            Self::Install(s) => s.timeout,
-            Self::Backup(s) => s.timeout,
-            Self::Credstore(s) => s.timeout,
-            Self::UnitInventory(s) => s.timeout,
-            Self::Helper(s) => s.timeout,
-            Self::Release(s) => s.timeout,
-            Self::Build(s) => s.timeout,
-            Self::Toolchain(s) => s.timeout,
-            Self::Image(s) => s.timeout,
+            Self::Transfer(transfer) => transfer.timeout(),
+            Self::Recipe(recipe) => recipe.timeout(),
         }
     }
 }
@@ -1133,7 +1275,8 @@ mod tests {
 
     #[test]
     fn resolve_single_server() -> Result<(), String> {
-        let plan = parse_script("# @server web1 deploy@web1.example.com\n").map_err(|e| e.to_string())?;
+        let plan =
+            parse_script("# @server web1 deploy@web1.example.com\n").map_err(|e| e.to_string())?;
         let hosts = resolve_hosts(&plan, &Target::new("web1"), &[]).map_err(|e| e.to_string())?;
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].alias, "web1");
@@ -1527,13 +1670,13 @@ mod tests {
             let script = format!("# @local\n{body}\n");
             let plan = parse_script(&script).map_err(|e| TestCaseError::fail(e.to_string()))?;
             let first = match &plan.steps[0] {
-                Step::Local(local) => local.script.clone(),
+                Step::Exec(ExecStep::Local(local)) => local.script.clone(),
                 other => return Err(TestCaseError::fail(format!("expected a local step, got {other:?}"))),
             };
             let round = format!("# @local\n{first}");
             let reparsed = parse_script(&round).map_err(|e| TestCaseError::fail(e.to_string()))?;
             let second = match &reparsed.steps[0] {
-                Step::Local(local) => local.script.clone(),
+                Step::Exec(ExecStep::Local(local)) => local.script.clone(),
                 other => return Err(TestCaseError::fail(format!("expected a local step, got {other:?}"))),
             };
             prop_assert_eq!(second, first);

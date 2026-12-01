@@ -44,10 +44,10 @@ pub use heredoc::{Heredoc, HeredocTracker};
 pub use parser::parse_script;
 pub use plan::{
     ActiveState, AssertStep, Assertion, BackupStep, BuildStep, CopyEntry, CopyStep, CredstoreStep,
-    EnabledState, EnvEntry, ExecutionPlan, ExportVar, HelperStep, ImageStep, InstallStep,
-    LocalStep, ReleaseStep, ReloadStep, RemoteStep, ResolvedHost, RunState, SecretEntry,
-    ServiceStep, Step, Target, ToolchainStep, UnitInventoryStep, WaitStep, Workdir, interpolate,
-    resolve_hosts,
+    EnabledState, EnvEntry, ExecStep, ExecutionPlan, ExportVar, HelperStep, ImageStep, InstallStep,
+    LocalStep, Recipe, ReleaseStep, ReloadStep, RemoteStep, ResolvedHost, RunState, SecretEntry,
+    ServiceStep, Step, Target, ToolchainStep, TransferStep, UnitStep, WaitStep, Workdir,
+    interpolate, resolve_hosts,
 };
 pub use shellflow_text::{
     is_valid_unit_name, is_valid_var_name, normalize_unit, shell_quote_single,

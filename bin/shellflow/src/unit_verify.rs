@@ -307,7 +307,7 @@ struct PlaybookFacts {
 
 /// One plan step the ordering rule cares about.
 ///
-/// A `# @backup` snapshots files; an `# @install` writes one. Both touch the
+/// A `# @recipe backup` snapshots files; an `# @install` writes one. Both touch the
 /// target in the order their directives appear, which is why the order in
 /// the plan is exactly the order of side effects.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -363,7 +363,7 @@ fn playbook_facts(repo: &Path, path: &Path) -> Option<PlaybookFacts> {
     };
     for step in plan.steps() {
         match step {
-            shellflow_core::Step::Copy(copy) => {
+            shellflow_core::Step::Transfer(shellflow_core::TransferStep::Copy(copy)) => {
                 for entry in &copy.entries {
                     let source = resolve(&entry.src, &facts);
                     facts.copy_sources.push(source.clone());
@@ -428,11 +428,11 @@ fn playbook_facts(repo: &Path, path: &Path) -> Option<PlaybookFacts> {
                     }
                 }
             }
-            shellflow_core::Step::Install(install) => {
+            shellflow_core::Step::Transfer(shellflow_core::TransferStep::Install(install)) => {
                 facts.installs.push((install.src.clone(), install.dst.clone()));
                 facts.ordered.push(PlanEvent::Install(resolve(&install.dst, &facts)));
             }
-            shellflow_core::Step::Backup(backup) => {
+            shellflow_core::Step::Recipe(shellflow_core::Recipe::Backup(backup)) => {
                 let paths = backup.paths.iter().map(|path| resolve(path, &facts)).collect();
                 facts.ordered.push(PlanEvent::Backup(paths));
             }
@@ -574,7 +574,7 @@ fn check_playbook(
 
 /// A backup that runs after the overwrite it is supposed to capture.
 ///
-/// The directives are executed in source order, so a `# @backup` line that
+/// The directives are executed in source order, so a `# @recipe backup` line that
 /// sits below the `# @install` lines snapshots the *new* content. The rule
 /// flags exactly that shape: a path backed up by a later step and written by
 /// an earlier one.
@@ -593,7 +593,7 @@ fn check_backup_order(facts: &PlaybookFacts, playbook: &Path, report: &mut Repor
                 location: playbook.display().to_string(),
                 message: format!(
                     "the backup of {dst} runs after the step that installs the same path: \
-                     move the `# @backup` line above the `# @install` line, so the snapshot captures the previous file"
+                     move the `# @recipe backup` line above the `# @install` line, so the snapshot captures the previous file"
                 ),
             });
         }
@@ -706,7 +706,7 @@ mod tests {
             dir.path().join("playbooks/deploy.sh"),
             "# @server api api\n\
              # @install ${WORKDIR}/svc/dufs.service -> /etc/systemd/system/dufs.service @api --mode 0644\n\
-             # @backup /etc/systemd/system/dufs.service @api\n",
+             # @recipe backup /etc/systemd/system/dufs.service @api\n",
         )
         .expect("write");
         let report = verify(dir.path()).expect("verify");
@@ -723,7 +723,7 @@ mod tests {
         fs::write(
             dir.path().join("playbooks/deploy.sh"),
             "# @server api api\n\
-             # @backup /etc/systemd/system/dufs.service @api\n\
+             # @recipe backup /etc/systemd/system/dufs.service @api\n\
              # @install ${WORKDIR}/svc/dufs.service -> /etc/systemd/system/dufs.service @api --mode 0644\n",
         )
         .expect("write");

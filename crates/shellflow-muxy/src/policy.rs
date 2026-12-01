@@ -20,17 +20,16 @@ pub enum TransportPolicy {
 pub enum StepClass {
     /// A remote block (`@remote`): the long ones, the whole point.
     Remote,
-    /// A service lifecycle step (`@service`).
+    /// A service lifecycle step (`@unit`).
     Service,
-    /// A readiness wait (`@wait_active`) or reload.
+    /// A readiness wait (`@unit` with `--wait-active`) or reload.
     Wait,
     /// Reload of a unit.
     Reload,
-    /// Builds and dumps that run for minutes (`@backup`, `@helper`,
-    /// `@release`, `@build`, `@toolchain`, `@image`).
+    /// Builds and dumps that run for minutes (`@recipe backup`, `@recipe helper`,
+    /// `@recipe release`, `@recipe build`, `@recipe toolchain`, `@recipe image`).
     LongHelper,
-    /// Seconds-long probes (`@assert`, `@install`, `@credstore`,
-    /// `@unit_inventory`).
+    /// Seconds-long probes (`@assert`, `@install`, `@recipe credstore`).
     ShortHelper,
     /// Syntax check (`--check`): byte-exact stdin, no PTY, no session.
     Check,

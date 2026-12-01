@@ -42,15 +42,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `# @` directive was swallowed as body text, producing a plan that looked
   valid and was missing steps. Parsing now fails with
   `line N: unterminated here-document `TAG`` pointing at the opening line.
-- **A helper timeout was classified as a script failure on the `@service` path**
-  while `@wait_active` called it a timeout — two ladders, two answers. Both use
+- **A helper timeout was classified as a script failure on the `@unit` path**
+  while `@unit` with `--wait-active` called it a timeout — two ladders, two answers. Both use
   `executor::classify_helper_exit`, so a slow host exits 5 (retry) and a broken
   deploy exits 4 (roll back) on every path.
 - **`--body 'hello world'` did not parse.** Seven directives tokenized their
   payload with `split_whitespace` while the other twenty-six were
-  quote-aware. All 33 now share `split_words`/`split_flags`.
+  quote-aware. All directives now share `split_words`/`split_flags`.
 - **`@assert foo banana` parsed and failed on the target.** `@assert` accepted
-  any `[A-Za-z0-9-]` state while `@assert_enabled` enforced four legal values.
+  any `[A-Za-z0-9-]` state while `@assert enabled` enforced four legal values.
   Both now use closed enums (`ActiveState`, `EnabledState`).
 - **Blocking `systemd` verbs ran on a tokio worker.** `wait`, `reload`,
   `exec` and `watchdog` poll with `std::thread::sleep`; they are now dispatched
@@ -77,7 +77,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   build, which removed 18 of the 31 `#[cfg(feature = "muxy")]` attributes from
   the step dispatch; what remains is the single transport decision and the
   attempt it guards.
-- **The target-side host verbs are tested.** `@service`'s policy (restart
+- **The target-side host verbs are tested.** `@unit`'s policy (restart
   only a running unit, wait only for a unit that exists, skip `enable` for a
   generated unit), the digest gate, the credential-store agreement check and
   the leak comparison are now pure functions with unit tests, which is what
@@ -123,9 +123,9 @@ semantics, and the systemd integration that makes "the unit is active" mean
 
 ### Added
 
-- **New DSL primitives.** `@service`, `@install`, `@backup`, `@credstore`,
-  `@assert_no_leak`, `@assert_digest`, `@assert_credstore`, `@unit_inventory`,
-  `@helper` and `@workdir`. Each one replaces a hand-written block that every
+- **New DSL primitives.** `@unit`, `@install`, `@recipe backup`, `@recipe credstore`,
+  `@assert no-leak`, `@assert digest`, `@assert credstore`, `shellflow host inventory`,
+  `@recipe helper` and `@workdir`. Each one replaces a hand-written block that every
   playbook spelled slightly differently — and that every playbook spelled
   *wrongly* in the same way.
 - **Target-side host helpers.** `shellflow host <service|install|backup|

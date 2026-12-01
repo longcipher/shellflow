@@ -1,4 +1,4 @@
-//! The `@assert` / `@assert_health` step: verify conditions on the target.
+//! The `@assert` / `@assert health` step: verify conditions on the target.
 //!
 //! Every playbook used to end with a hand-written tail — `systemctl
 //! is-active`, a `curl -f`, a `grep` over the journal — and every one of
@@ -9,7 +9,7 @@
 //!
 //! ```text
 //! # @assert dufs active
-//! # @assert_health http://127.0.0.1:8080/health
+//! # @assert health http://127.0.0.1:8080/health
 //! ```
 //!
 //! All the assertions of a step travel in **one** round trip: a single
@@ -260,9 +260,9 @@ fn command_for(check: &Assertion, step_timeout: Option<u64>) -> String {
                 .map(|port| {
                     format!(
                         "if ! command -v ss >/dev/null 2>&1 || ! command -v grep >/dev/null 2>&1; then \
-                         echo 'ss and grep are required for @assert_port_free'; false; \
+                         echo 'ss and grep are required for @assert port-free'; false; \
                          elif ! sfw_ss_out=$(ss -ltn 2>/dev/null); then \
-                         echo 'ss failed for @assert_port_free'; false; \
+                         echo 'ss failed for @assert port-free'; false; \
                          else \
                          if printf '%s\\n' \"$sfw_ss_out\" | grep -qE \":{port}[[:space:]]\"; then \
                          rc=0; else rc=$?; fi; \
@@ -271,7 +271,7 @@ fn command_for(check: &Assertion, step_timeout: Option<u64>) -> String {
                          elif [ \"$rc\" -eq 1 ]; then \
                          echo 'port {port} is free'; \
                          else \
-                         echo 'grep failed for @assert_port_free'; false; \
+                         echo 'grep failed for @assert port-free'; false; \
                          fi; \
                          fi"
                     )
@@ -373,7 +373,7 @@ fn command_for(check: &Assertion, step_timeout: Option<u64>) -> String {
             args.push(lines.unwrap_or(200).to_string());
             format!(
                 "if [ -x {helper} ]; then exec {helper} host assert-no-leak {args}; fi; \
-                 echo 'the target-side shellflow helper is required for @assert_no_leak'; false",
+                 echo 'the target-side shellflow helper is required for @assert no-leak'; false",
                 helper = quote(crate::executor::host::HELPER_PATH),
                 args = args.join(" "),
             )
@@ -390,14 +390,14 @@ fn command_for(check: &Assertion, step_timeout: Option<u64>) -> String {
             }
             format!(
                 "if [ -x {helper} ]; then exec {helper} host assert-digest {args}; fi; \
-                 echo 'the target-side shellflow helper is required for @assert_digest'; false",
+                 echo 'the target-side shellflow helper is required for @assert digest'; false",
                 helper = quote(crate::executor::host::HELPER_PATH),
                 args = args.join(" "),
             )
         }
         Assertion::Credstore { service } => format!(
             "if [ -x {helper} ]; then exec {helper} host assert-credstore {service}; fi; \
-             echo 'the target-side shellflow helper is required for @assert_credstore'; false",
+             echo 'the target-side shellflow helper is required for @assert credstore'; false",
             helper = quote(crate::executor::host::HELPER_PATH),
             service = quote(service),
         ),

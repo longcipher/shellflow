@@ -178,7 +178,7 @@ impl Batch {
     /// Run the batch against one destination with an explicit budget.
     ///
     /// The budget is a parameter because the executor's assertion path has its
-    /// own `@assert_health --timeout` budget and must not be held to the
+    /// own `@assert health --timeout` budget and must not be held to the
     /// maintenance subcommand's 300 s.
     pub(crate) fn run_dest_within(
         &self,

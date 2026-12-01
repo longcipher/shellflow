@@ -239,7 +239,7 @@ check-public-ips:
 
     files = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True).stdout
     pattern = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-    fixtures = {"doc.example.com"}  # documentation-range test fixture
+    fixtures = set()  # no IP literals are allowed in tracked files
     leaks = []
     for raw in files.split(b"\0"):
         if not raw:

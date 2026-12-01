@@ -1,4 +1,4 @@
-//! The `@image` step: pull container images and report digest drift.
+//! The `@recipe image` step: pull container images and report digest drift.
 //!
 //! Pulls each image, compares the digest before and after, and reports which
 //! images actually moved — the pull/compare/prune loop every container fleet
@@ -7,7 +7,7 @@
 
 use crate::executor::quote;
 
-/// The remote command for `@image`.
+/// The remote command for `@recipe image`.
 pub(super) fn image_command(images: &[String], prune: bool) -> String {
     let list: Vec<String> = images.iter().map(|i| quote(i)).collect();
     let prune_step = if prune {

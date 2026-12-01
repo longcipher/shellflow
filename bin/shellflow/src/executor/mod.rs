@@ -250,7 +250,7 @@ pub(crate) enum HostOutcome {
 /// Classify one target-side helper exit code.
 ///
 /// The helper protocol is a wire contract (`crate::exit::helper`), and the
-/// `@service`/`@install`/`@backup` fan-out and the `@wait_active` path each
+/// `@unit`/`@install`/`@recipe backup` fan-out and the `@unit` with `--wait-active` path each
 /// used to build their own ladder — which drifted: a helper timeout was a
 /// script failure on one path and a timeout on the other. Design §6 keeps the
 /// two apart on purpose (a slow host is a retry, a failed deploy is a
@@ -451,7 +451,7 @@ mod tests {
 
     #[test]
     fn the_helper_ladder_separates_a_timeout_from_a_failure() {
-        // The `@service`/`@install`/`@backup` fan-out and the `@wait_active`
+        // The `@unit`/`@install`/`@recipe backup` fan-out and the `@unit` with `--wait-active`
         // path share this mapping. They used to build it separately and
         // disagreed about exit 4: one called it a script failure (exit 4 of
         // the CLI, roll back) and the other a timeout (exit 5, retry).

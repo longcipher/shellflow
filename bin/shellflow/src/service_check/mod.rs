@@ -231,7 +231,7 @@ fn check_unit(
 
     // The host's listening sockets with their occupants: the answer to
     // "what is on this port" without the manual `ss`/`nft`/`podman`
-    // archaeology. Informational only — `@assert_port` / `@assert_port_free`
+    // archaeology. Informational only — `@assert port` / `@assert port-free`
     // are the gates.
     for message in
         listening_ports(&sections.get("ports").map_or_else(String::new, |s| s.body.clone()))

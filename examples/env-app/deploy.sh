@@ -46,48 +46,33 @@ echo "==> Build complete: $(ls -lh "${WORKDIR}/env-app" | awk '{print $5}')"
 # @copy $WORKDIR/env-app -> $WORKDIR/env-app @api
 # @copy $WORKDIR/env-app.service -> $WORKDIR/env-app.service @api
 
-# === 3. Remote: install binary + unit + plaintext env file ===
-# @name install
+# === 3. Remote: build the plaintext env file ===
+# @name env-file
 # @remote api
 # @timeout 120
 set -eu
-echo "==> Installing on $(hostname)..."
-
-sudo install -d -m 0755 /opt/env-app/bin
-sudo install -m 0755 "${WORKDIR}/env-app" /opt/env-app/bin/env-app
-sudo install -d -m 0755 /etc/env-app
-sudo install -m 0644 "${WORKDIR}/env-app.service" /etc/systemd/system/env-app.service
-
-# The plaintext env file: values come from the `@env` literals above
-# (injected into this block's environment by shellflow, masked in output).
-# Written 0600 root:root — readable by root only. `set -eu` fails the block
-# on unset variables; the empty check catches set-but-empty values.
+echo "==> Preparing env file on $(hostname)..."
 : > /tmp/env-app.env
 for key in APP_GREETING APP_TOKEN; do
   val=$(printenv "$key")
   [ -n "$val" ] || { echo "!! ${key} is empty, aborting" >&2; exit 1; }
   printf '%s=%s\n' "$key" "$val" >> /tmp/env-app.env
 done
-sudo install -m 0600 /tmp/env-app.env /etc/env-app/env-app.env
-rm -f /tmp/env-app.env
-echo "==> installed (plaintext env on target disk — the demo's web1-off)"
 
-rm -f "${WORKDIR}/env-app" "${WORKDIR}/env-app.service"
+# === 4. Atomic installs (the runner owns temp+rename and modes) ===
+# @install $WORKDIR/env-app -> /opt/env-app/bin/env-app @api --mode 0755 --dir-mode 0755
+# @install $WORKDIR/env-app.service -> /etc/systemd/system/env-app.service @api --mode 0644 --dir-mode 0755
+# @install /tmp/env-app.env -> /etc/env-app/env-app.env @api --mode 0600 --dir-mode 0700
 
-# === 4. Remote: enable + run (oneshot) ===
-# @name run
-# @remote api
-set -eu
-sudo systemctl daemon-reload
-sudo systemctl enable env-app.service
-sudo systemctl restart env-app.service
-sudo systemctl is-active env-app.service
+# === 5. Lifecycle + assertion ===
+# @unit env-app.service @api --enable --restart --wait --verify
+# @assert env-app.service active @api
 
-# === 5. Remote: verify ===
+# === 6. Remote: verify output and clean staging files ===
 # @name verify
 # @remote api
 set -eu
-echo "==> env-app status: $(sudo systemctl is-active env-app.service)"
 echo "==> last run output (values masked by the app itself):"
 sudo journalctl -u env-app.service --no-pager -n 8
+rm -f /tmp/env-app.env "${WORKDIR}/env-app" "${WORKDIR}/env-app.service"
 echo "==> verify complete"

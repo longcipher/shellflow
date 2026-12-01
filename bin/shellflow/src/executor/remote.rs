@@ -472,7 +472,7 @@ fn resolve_or_report(
     }
 }
 
-/// Run one target-command step (`@service`, `@install`, `@backup`, …) on
+/// Run one target-command step (`@unit`, `@install`, `@recipe backup`, …) on
 /// already-resolved hosts.
 ///
 /// The transport choice (ssh/muxy) and the per-host fan-out are owned by
@@ -533,7 +533,7 @@ async fn run_single_step(
         return (Some(RunError::Plan), Ok(Vec::new()));
     }
     match step {
-        shellflow_core::Step::Local(local) => {
+        shellflow_core::Step::Exec(shellflow_core::ExecStep::Local(local)) => {
             let outcome = super::local::run_local_step(
                 &setup.ui,
                 &setup.run_state,
@@ -545,7 +545,7 @@ async fn run_single_step(
             .await;
             (None, outcome)
         }
-        shellflow_core::Step::Remote(remote) => {
+        shellflow_core::Step::Exec(shellflow_core::ExecStep::Remote(remote)) => {
             let Some(hosts) = resolve_or_report(plan, setup, step_no, &remote.target) else {
                 return plan_failure();
             };
@@ -561,7 +561,7 @@ async fn run_single_step(
             };
             (None, run_remote_step(&ctx, remote, hosts, config).await)
         }
-        shellflow_core::Step::Copy(copy) => {
+        shellflow_core::Step::Transfer(shellflow_core::TransferStep::Copy(copy)) => {
             let Some(hosts) = resolve_or_report(plan, setup, step_no, &copy.target) else {
                 return plan_failure();
             };
@@ -576,7 +576,7 @@ async fn run_single_step(
             };
             super::copy::run_copy_step(&copy_args, copy, hosts, config).await
         }
-        shellflow_core::Step::Wait(wait) => {
+        shellflow_core::Step::Unit(shellflow_core::UnitStep::Wait(wait)) => {
             let Some(hosts) = resolve_or_report(plan, setup, step_no, &wait.target) else {
                 return plan_failure();
             };
@@ -617,7 +617,7 @@ async fn run_single_step(
                 .await,
             )
         }
-        shellflow_core::Step::Helper(helper) => {
+        shellflow_core::Step::Recipe(shellflow_core::Recipe::Helper(helper)) => {
             let Some(hosts) = resolve_or_report(plan, setup, step_no, &helper.target) else {
                 return plan_failure();
             };
@@ -635,7 +635,7 @@ async fn run_single_step(
                 .await,
             )
         }
-        shellflow_core::Step::Reload(reload) => {
+        shellflow_core::Step::Unit(shellflow_core::UnitStep::Reload(reload)) => {
             let Some(hosts) = resolve_or_report(plan, setup, step_no, &reload.target) else {
                 return plan_failure();
             };
@@ -657,7 +657,7 @@ async fn run_single_step(
                 .await,
             )
         }
-        shellflow_core::Step::Service(service) => {
+        shellflow_core::Step::Unit(shellflow_core::UnitStep::Service(service)) => {
             let Some(hosts) = resolve_or_report(plan, setup, step_no, &service.target) else {
                 return plan_failure();
             };
@@ -688,7 +688,7 @@ async fn run_single_step(
                 .await,
             )
         }
-        shellflow_core::Step::Install(install) => {
+        shellflow_core::Step::Transfer(shellflow_core::TransferStep::Install(install)) => {
             let Some(hosts) = resolve_or_report(plan, setup, step_no, &install.target) else {
                 return plan_failure();
             };
@@ -734,7 +734,7 @@ async fn run_single_step(
                 .await,
             )
         }
-        shellflow_core::Step::Backup(backup) => {
+        shellflow_core::Step::Recipe(shellflow_core::Recipe::Backup(backup)) => {
             let Some(hosts) = resolve_or_report(plan, setup, step_no, &backup.target) else {
                 return plan_failure();
             };
@@ -776,7 +776,7 @@ async fn run_single_step(
                 .await,
             )
         }
-        shellflow_core::Step::Credstore(credstore) => {
+        shellflow_core::Step::Recipe(shellflow_core::Recipe::Credstore(credstore)) => {
             let Some(hosts) = resolve_or_report(plan, setup, step_no, &credstore.target) else {
                 return plan_failure();
             };
@@ -796,26 +796,7 @@ async fn run_single_step(
                 .await,
             )
         }
-        shellflow_core::Step::UnitInventory(inventory) => {
-            let Some(hosts) = resolve_or_report(plan, setup, step_no, &inventory.target) else {
-                return plan_failure();
-            };
-            (
-                None,
-                run_target_step(
-                    setup,
-                    step_no,
-                    config,
-                    hosts,
-                    super::host::unit_inventory_command(),
-                    "unit inventory".to_string(),
-                    super::transport::StepClass::ShortHelper,
-                    build_runner_env(plan.env()),
-                )
-                .await,
-            )
-        }
-        shellflow_core::Step::Release(release) => {
+        shellflow_core::Step::Recipe(shellflow_core::Recipe::Release(release)) => {
             let Some(hosts) = resolve_or_report(plan, setup, step_no, &release.target) else {
                 return plan_failure();
             };
@@ -842,7 +823,7 @@ async fn run_single_step(
                 .await,
             )
         }
-        shellflow_core::Step::Build(build) => {
+        shellflow_core::Step::Recipe(shellflow_core::Recipe::Build(build)) => {
             let Some(hosts) = resolve_or_report(plan, setup, step_no, &build.target) else {
                 return plan_failure();
             };
@@ -861,7 +842,7 @@ async fn run_single_step(
                 .await,
             )
         }
-        shellflow_core::Step::Toolchain(toolchain) => {
+        shellflow_core::Step::Recipe(shellflow_core::Recipe::Toolchain(toolchain)) => {
             let Some(hosts) = resolve_or_report(plan, setup, step_no, &toolchain.target) else {
                 return plan_failure();
             };
@@ -880,7 +861,7 @@ async fn run_single_step(
                 .await,
             )
         }
-        shellflow_core::Step::Image(image) => {
+        shellflow_core::Step::Recipe(shellflow_core::Recipe::Image(image)) => {
             let Some(hosts) = resolve_or_report(plan, setup, step_no, &image.target) else {
                 return plan_failure();
             };
@@ -1176,7 +1157,7 @@ fn target_host_aliases(
     let mut aliases = std::collections::BTreeSet::new();
     let mut raw = std::collections::BTreeSet::new();
     for (_, step) in selected {
-        // One accessor instead of a sixteen-arm match: a new step variant
+        // One accessor instead of a per-variant match: a new step variant
         // must not have to be added here as well.
         let Some(target) = step.target() else {
             continue;

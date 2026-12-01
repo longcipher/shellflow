@@ -111,7 +111,7 @@ All other lines (including plain comments) belong to the current block.
 |---|---|---|
 | `@server` | `# @server <name> <ssh-spec>` | Declare a server alias. `<ssh-spec>` = `[user@]host[:port]` |
 | `@group` | `# @group <name> <member>[,<member>…]` | Declare a group of server aliases |
-| `@env` | `# @env <KEY>` / `# @env <KEY>=<value>` | Inject an env var into subsequent blocks — remote blocks and every runner step (`@service` family, `@install`, `@backup`, `@credstore`, `@unit_inventory`, `@release`, `@build`, `@toolchain`, `@image`). No `=value` → copy from shellflow's own environment, skipped while unset. Values never appear in argv and are masked in previews/traces (§7.2, §9) |
+| `@env` | `# @env <KEY>` / `# @env <KEY>=<value>` | Inject an env var into subsequent blocks — remote blocks and every runner step (`@unit`, `@install`, `@recipe`). No `=value` → copy from shellflow's own environment, skipped while unset. Values never appear in argv and are masked in previews/traces (§7.2, §9) |
 | `@local` | `# @local` | Following lines run on the local machine (default at start) |
 | `@remote` | `# @remote <target>` | Following lines stream to `<target>` (alias, group, or raw ssh-spec; `@`-prefix optional) |
 | `@copy` | `# @copy <src> -> <dst> @<target> [--delete] [--exclude <glob>]` | Sync a local file/dir to `<dst>` on all hosts in `<target>`. `--delete` mirrors removal of remote extras; in `--local` mode it swaps a staged copy into place so a failed copy cannot empty the destination. `--exclude` (repeatable) is honored by the rsync path and warned as ignored on the scp fallback and in `--local` mode. `src`/`dst` support `$VAR`/`${VAR}` interpolation from `@export`ed state (§4.4) |
@@ -120,32 +120,20 @@ All other lines (including plain comments) belong to the current block.
 | `@timeout` | `# @timeout <seconds>` | Cap the next block per host; on expiry the child is SIGTERM'd, then SIGKILL'd after a grace period (§7.5) |
 | `@name` | `# @name <label>` | Label the next block (for `--only`/`--skip` filtering and reporting) |
 | `@only_if` | `# @only_if <command>` | Guard: run next block only where `<command>` succeeds (exit 0); otherwise report `SKIPPED` |
-| `@wait_active` | `# @wait_active <unit> @<target> [--timeout SECS]` | Poll `systemctl is-active <unit>` on every target host until it reports active or the budget expires (default 300s). Replaces the hand-rolled `for`/`sleep`/`ss` poll loops that differ in every playbook. A host that never reports active is `FAILED` (script class); an unreachable host is a transport failure (§6) |
-| `@assert` | `# @assert <unit> [@<target>] [<state>]` | Assert the unit's `ActiveState` on the target (default `active`). The target is inherited from the previous step when it is not given. A failed assertion fails the step (script class) |
-| `@assert_health` | `# @assert_health <url> [@<target>] [--expect CODES] [--method M] [--body D] [--header H]` | Assert that the URL answers with an accepted HTTP status (any 2xx/3xx by default; `--expect` takes exact codes and classes such as `2xx`). `--method`/`--body`/`--header` cover endpoints that only answer POST. The probe waits (up to the step's timeout) on the target, so a service that was just started is not failed for the wrong reason. The target is inherited from the previous step |
-| `@assert_port` | `# @assert_port <port>[,<port>…] [@<target>] [--udp]` | Assert that the ports are listening, waiting up to the step's timeout (in one round trip, not one per poll). `--udp` checks the UDP sockets. The target is inherited from the previous step |
-| `@assert_port_free` | `# @assert_port_free <port>[,<port>…] [@<target>]` | Assert that the ports have no listener. Requires `ss` and `grep` on the target; a target without them fails the assertion rather than reporting a free port. A conflict names the occupant (the listening process, `nft` DNAT rules, container publish mappings) instead of just "address in use" |
-| `@assert_enabled` | `# @assert_enabled <unit> <enabled\|disabled\|static\|masked> [@<target>]` | Assert the unit's boot state. The expected state is declared next to the unit, so enablement drift fails the deploy instead of waiting for a reboot surprise |
-| `@assert_rendered` | `# @assert_rendered <path> [@<target>]` | Assert that the file exists and holds no unexpanded `${…}` placeholder. The target is inherited from the previous step |
-| `@assert_no_leak` | `# @assert_no_leak <unit> [@<target>] [--lines N]` | Assert that no credential **value** of the unit's store appears in its journal, its command line, or its environment. The check is value-based: the target-side helper decrypts the store and compares, so a playbook needs no per-service regular expression and the plaintext never reaches the script, the command line, or the log |
-| `@assert_digest` | `# @assert_digest <path> [@<target>] [--sha256 HEX] [--local PATH]` | Assert that the file matches a digest (`--sha256`) or the controller's copy of it (`--local`). A real drift gate: the hand-written `md5sum` printed a digest that nothing compared |
-| `@assert_credstore` | `# @assert_credstore <service> [@<target>]` | Assert that the service's credential store exists, is `0700`/`0600`, and holds exactly the keys the unit declares. A key in one and not the other is a unit that fails to start with a cryptic systemd error; this makes it a readable failure |
+| `@unit` | `# @unit <unit> @<target> [--verify] [--enable] [--restart] [--reload] [--wait] [--wait-active] [--force-start] [--signal SIG] [--timeout SECS]` | Canonical lifecycle verb. `--wait-active` waits for `ActiveState=active`; a standalone `--reload` uses the unit's `ExecReload=` or an explicit `--signal`; service flags (`--verify`, `--enable`, `--restart`, `--force-start`) select the full lifecycle, and `--wait` then waits for readiness |
+| `@assert` | `# @assert <unit> [@<target>] [<state>]` or `# @assert <kind> <args…> [@<target>]` | Assert a unit's `ActiveState` (default `active`), or a check selected by `<kind>`: `health`, `port`, `port-free` (`port_free`), `enabled`, `rendered`, `no-leak` (`no_leak`), `digest`, or `credstore`. Each kind accepts its original assertion options. Consecutive assertions sharing a target merge into one step, and a failed assertion fails the step (script class) |
 | `@workdir` | `# @workdir [--prefix NAME]` | Declare the run's **remote** staging directory, published to the run state as `WORKDIR`. The controller never creates it, so a run leaves nothing behind on the machine that drives the deployment; the target's copy is removed when the run ends |
-| `@helper` | `# @helper [@<target>] [--source DIR] [--triple T] [--install-path PATH]` | Build, cache, ship, and atomically install the target-side helper. The build is the expensive part of a deploy, so the artifact is cached by source revision and target triple: the second service reuses the first one's build |
-| `@backup` | `# @backup <path>… @<target> [--keep N] [--seal] [--dir PATH] [--service S]` | Snapshot the paths for rollback, keep the newest `N`, and shred the rest. `--seal` encrypts the snapshot with the host key, so no plaintext lands on disk. The "no plaintext left behind" guarantee is **structural**: the helper checks the files *it* wrote, not a directory re-globbed through a pipeline that cannot fail |
 | `@install` | `# @install <src> -> <dst> @<target> [--mode M] [--owner U:G] [--dir-mode M]` | Install a file on the target **atomically**: the data is written to a temporary name in the destination directory and renamed into place, so a reader (systemd, `systemctl cat`, a concurrent `daemon-reload`) never observes a half-written unit file, config, or binary |
-| `@credstore` | `# @credstore <service> @<target> [--require KEY,…]` | Seal the service's credential store and check it against the keys the unit declares |
-| `@service` | `# @service <unit> @<target> [--enable] [--restart] [--reload] [--wait] [--verify] [--force-start]` | Drive the unit's lifecycle: verify the installed unit, reload the manager, enable it, restart it, wait for it to be ready. `--restart` restarts a unit that was **running** and leaves a unit that was not running alone — restarting an inactive unit *starts* it, which is the opposite of what an operator who keeps a unit stopped wants. `--force-start` overrides that deliberately |
-| `@reload` | `# @reload <unit> @<target> [--signal SIG] [--wait] [--timeout SECS]` | Reload a unit through its own `ExecReload=` (or an explicit `--signal`); `--wait` waits for readiness. A reload that cannot be performed fails instead of degrading into a restart |
-| `@unit_inventory` | `# @unit_inventory [@<target>]` | List the units installed on the target. A **report**, not a gate: a pre-existing finding must never block an unrelated deploy |
-| `@release` | `# @release <owner/repo> @<target> --installed-cmd CMD --asset PATTERN --to DIR [--base-url URL] [--sha256 HEX]` | Track a GitHub release: resolve the newest tag (via the `releases/latest` redirect, falling back to the API), compare against the installed binary, and download the matching asset only on drift. `{tag}`/`{version}` expand to the `v`-prefixed/bare tag; the install is atomic; an unresolvable release skips instead of failing. `--base-url` overrides the download host for vendor CDNs and must be `https`; `--sha256` verifies the downloaded asset before extraction |
-| `@build` | `# @build <repo-url> @<target> --ref REF --build CMD --artifacts A… --install-dirs D… [--prep CMD] [--workdir DIR] [--units U…] [--version-flag F] [--min-free-gb N] [--allow-branch]` | Build a pinned ref from source on the target: fetch and detached-checkout, native build, disk guard, fresh-binary preflight (declared flag first, then the flag chain), backup, atomic install, restart-only-running units, auto-rollback (old binary restored, unit re-started) on restart failure. `REF` must be a 4–40 character commit id; a branch or tag requires `--allow-branch` because it can move. Artifacts support `path=name` renames. `--prep` runs at the repo root after checkout (e.g. submodule init). `--workdir` builds inside an existing checkout instead of cloning (for cross-repo path deps); checkout there is never forced |
-| `@toolchain` | `# @toolchain <tool,…> @<target>` | Update language toolchains (`os`, `aur`, `rustup`, `cargo`, `go`, `npm`, `pipx`, `uv`, `foundry`, `proto`, `gh`). Each missing tool reports SKIP; any failed update fails the step. The per-tool quirks (AUR never under sudo, `uv tool upgrade --all`, foundry skipped while `anvil` runs) are owned by the runner |
-| `@image` | `# @image <image…> @<target> [--prune]` | Pull container images (podman, then docker), compare digests before/after, report MOVED/SAME/FAIL per image |
+| `@recipe` | `# @recipe <name> <args…>` | Canonical high-level spelling for `toolchain`, `image`, `backup`, `credstore`, `helper`, `release`, and `build`. Recipes keep their existing argument validation and executor behavior |
 
-**Assertion steps.** Consecutive assertions that share a target are merged
-into **one** step: the whole group travels in a single SSH round trip, and the
-operator sees which condition failed. A *named* assertion is its own step, so
+**Assertion steps.** The canonical spelling is `@assert <kind> …`. Kind-specific options are
+unchanged: health takes `--expect`, `--method`, `--body`, and `--header`;
+port takes `--udp`; enabled takes the expected boot state; no-leak takes
+`--lines`; digest takes `--sha256` or `--local`. A unit whose bare name is a
+kind word is asserted with its `.service` suffix (for example
+`@assert health.service active @api`). Consecutive assertions that
+share a target are merged into **one** step: the whole group travels in a
+single SSH round trip, and the operator sees which condition failed. A *named* assertion is its own step, so
 it can be selected on its own with `--only`. An assertion's path or URL may
 name a captured variable (`/run/${SVC}/config.toml`); it is resolved from
 the run state, like a `@copy` path. The target may be
@@ -153,6 +141,10 @@ omitted, in which case it is inherited from the previous step — the common
 case is therefore a single short line. An assertion step replaces the
 hand-written `systemctl is-active && curl -f` tail that every playbook used
 to end with, and that every playbook spelled differently.
+
+Unit inventory is a target-side report (`shellflow host inventory`), not a
+plan step. Keeping it out of the DSL prevents a read-only report from becoming
+an accidental deployment gate.
 
 **Rules:**
 
@@ -163,11 +155,9 @@ to end with, and that every playbook spelled differently.
 3. Blocks default to `local` until an explicit `@remote`/`@copy`/`@local`.
    `@copy` is a self-contained step that carries its own target, and it returns
    the block mode to `local` — the lines that follow are not streamed to the
-   copy's remote target. Other self-contained steps (`@wait_active`,
-   `@reload`, `@assert*`, `@service`, `@install`, `@backup`, `@credstore`,
-   `@helper`, `@workdir`, `@unit_inventory`, `@release`, `@build`,
-   `@toolchain`, `@image`) leave the ambient mode unchanged:
-   lines after `# @service …` still run where the previous `@remote`/`@local`
+   copy's remote target. Other self-contained steps (`@unit`, `@assert`, `@install`, `@recipe`,
+   `@workdir`) leave the ambient mode unchanged:
+   lines after `# @unit …` still run where the previous `@remote`/`@local`
    put them.
 4. `@env`, `@only_if`, `@timeout`, and `@name` apply to the *next* block that
    contains statements. `@export` applies to the *preceding* local block and is
@@ -285,26 +275,40 @@ pub struct CopyStep {
 
 #[derive(Clone, Debug)]
 pub enum Step {
+    Exec(ExecStep),
+    Unit(UnitStep),
+    Assert(AssertStep),
+    Transfer(TransferStep),
+    Recipe(Recipe),
+}
+
+pub enum ExecStep {
     Local(LocalStep),
     Remote(RemoteStep),
+}
+
+pub enum TransferStep {
     Copy(CopyStep),
+    Install(InstallStep),
+}
+
+pub enum UnitStep {
     Wait(WaitStep),
     Reload(ReloadStep),
-    Assert(AssertStep),
     Service(ServiceStep),
-    Install(InstallStep),
+}
+
+pub enum Recipe {
     Backup(BackupStep),
     Credstore(CredstoreStep),
-    UnitInventory(UnitInventoryStep),
     Helper(HelperStep),
-    // Added after this section was written; see §4.1 for the directives.
-    Build(BuildStep),
     Release(ReleaseStep),
+    Build(BuildStep),
     Toolchain(ToolchainStep),
     Image(ImageStep),
 }
 
-/// A wait-for-active step (`@wait_active`).
+/// A wait-for-active step (`@unit` with `--wait-active`).
 #[derive(Clone, Debug)]
 pub struct WaitStep {
     pub name: Option<String>,
@@ -427,13 +431,13 @@ shellflow/
 │       │   │   ├── remote.rs    # step dispatch, ssh streaming, login-shell probe
 │       │   │   ├── local.rs     # bash -c, guard, @export capture
 │       │   │   ├── copy.rs      # rsync + scp fallback, staged --delete swap
-│       │   │   ├── host.rs      # @service/@install/@backup/@credstore/@helper
+│       │   │   ├── host.rs      # @unit/@install/@recipe helper
 │       │   │   ├── helper.rs    # the systemd helper protocol (wait/reload)
 │       │   │   ├── assert_step.rs # @assert and the --check probe
-│       │   │   ├── build.rs     # @build
-│       │   │   ├── release.rs   # @release
-│       │   │   ├── toolchain.rs # @toolchain
-│       │   │   ├── image.rs     # @image
+│       │   │   ├── build.rs     # @recipe build
+│       │   │   ├── release.rs   # @recipe release
+│       │   │   ├── toolchain.rs # @recipe toolchain
+│       │   │   ├── image.rs     # @recipe image
 │       │   │   ├── muxy.rs      # the muxy adapter (same payload shape)
 │       │   │   ├── transport.rs # the one ssh argv / rsync `-e` builder
 │       │   │   ├── cancel.rs    # cooperative cancellation for the interrupt path
@@ -840,7 +844,7 @@ drift away from the sources they come from, and the drift is silent.
    hardening is a default, not an opt-in; a unit that cannot take it says so
    in its manifest (`hardening = false`).
 5. **Does every backup run before the install it protects?** The directives
-   execute in source order, so a `# @backup` line that sits below the
+   execute in source order, so a `# @recipe backup` line that sits below the
    `# @install` lines snapshots the **new** file: the rollback copy would
    restore what was just deployed. The check compares the plan's own step
    order.
@@ -1376,8 +1380,6 @@ The engine spends SSH round trips, so they are counted explicitly:
 | Remote block with `@only_if` | **1** — the guard is folded into the payload and reports "skip" through a dedicated exit code, instead of costing a second connection |
 | Copy | 1 probe per host per run (cached) + 1 rsync per transfer group |
 | `@assert` group | 1 (one framed batch) |
-| `@service`, `@install`, `@backup`, `@credstore`, `@unit_inventory` | 1 each |
-| `@wait_active` | 1 (the whole poll loop runs on the target) |
 | `service check` | 1 (eight queries batched) |
 | `service status` | 1 per host, **concurrently** |
 
@@ -1670,8 +1672,8 @@ apply to `run`.
 ```bash
 #!/usr/bin/env shellflow
 
-# @server web-1 deploy@web-1.example.com
-# @server web-2 deploy@web-2.example.com
+# @server web-1 deploy@web1.example.com1
+# @server web-2 deploy@web1.example.com2
 # @group  web  web-1,web-2
 
 # @secrets services/myapp/env/prod.env.age
@@ -1779,8 +1781,8 @@ A `@secrets` path may contain `{host}`, which expands to the **target alias**
 of each host the selected steps actually reach (after `--target` restriction):
 
 ```bash
-# @server web-1 deploy@web-1.example.com
-# @server web-2 deploy@web-2.example.com
+# @server web-1 deploy@web1.example.com1
+# @server web-2 deploy@web1.example.com2
 # @group  web  web-1,web-2
 
 # @secrets services/myapp/{host}.env.age
@@ -2032,9 +2034,9 @@ Target-side stores need no action when only the age key changes: the values are
 the same, so the seal fingerprint is unchanged. When a value changes, the next
 deploy re-seals because the fingerprint covers values, host key and ciphertext
 digests; `host credstore` also decrypts the store before reporting agreement,
-and `@assert_no_leak` fails closed when decryption fails.
+and `@assert no-leak` fails closed when decryption fails.
 
 Incident sequence: revoke values at their providers; re-encrypt the files with
 `secret reencrypt --check-identity NEW`; verify with `secret find-duplicates -i NEW`
-and `secret keys-check`; deploy each affected service (`@credstore` re-seals) and
-restart its unit; verify with `@assert_credstore` and `@assert_no_leak`.
+and `secret keys-check`; deploy each affected service (`@recipe credstore` re-seals) and
+restart its unit; verify with `@assert credstore` and `@assert no-leak`.

@@ -111,7 +111,7 @@ fn append_capture(script: &str, vars: &[ExportVar]) -> String {
 
 /// Resolve the plan-level `@env` entries for a runner step.
 ///
-/// Runner steps (`@toolchain`, `@build`, `@image`, and the `@service` family)
+/// Runner steps (`@recipe toolchain`, `@recipe build`, `@recipe image`, and the `@unit` family)
 /// execute generated commands, so they never see the exported run-state
 /// wholesale; they receive exactly the entries the plan declares. A bare
 /// `@env KEY` reads the controller environment at run time and is skipped

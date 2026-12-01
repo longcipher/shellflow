@@ -74,27 +74,15 @@ lines belong to the current block.
 | `@timeout` | `# @timeout <seconds>` | Per-step timeout for the next block |
 | `@name` | `# @name <label>` | Name the next block (for `--only`/`--skip`/reporting) |
 | `@only_if` | `# @only_if <command>` | Skip the next block where `<command>` fails |
-| `@wait_active` | `# @wait_active <unit> @<target> [--timeout SECS]` | Poll `systemctl is-active` until active or budget expires (default 300s). Replaces hand-rolled `for/sleep/ss` loops; a timeout is a script-class failure |
-| `@assert` | `# @assert <unit> [@<target>] [<state>]` | Assert the unit's `ActiveState` (default `active`); the target is inherited from the previous step |
-| `@assert_health` | `# @assert_health <url> [@<target>] [--expect CODES] [--method M] [--body D] [--header H]` | Assert the URL answers with an accepted status (any 2xx/3xx by default). The probe **waits** (up to the step's timeout) |
-| `@assert_port` | `# @assert_port <port>[,<port>…] [@<target>] [--udp]` | Assert the ports are listening, waiting up to the step's timeout |
-| `@assert_port_free` | `# @assert_port_free <port>[,<port>…] [@<target>]` | Assert the ports have no listener. Requires `ss` and `grep` on the target; a target without them fails the assertion rather than reporting a free port. A conflict names the occupant: the listening process, `nft` DNAT rules, and container publish mappings |
-| `@assert_enabled` | `# @assert_enabled <unit> <enabled\|disabled\|static\|masked> [@<target>]` | Assert the unit's boot state (`systemctl is-enabled`). Declares the expected state next to the unit so enablement drift fails the deploy |
-| `@assert_rendered` | `# @assert_rendered <path> [@<target>]` | Assert the file exists and holds no unexpanded `${…}` placeholder |
-| `@assert_no_leak` | `# @assert_no_leak <unit> [@<target>] [--lines N]` | Assert no credential **value** of the unit's store appears in its journal, command line, or environment. Value-based: the helper decrypts the store and compares |
-| `@assert_digest` | `# @assert_digest <path> [@<target>] [--sha256 HEX] [--local PATH]` | Assert the file matches a digest or the controller's copy — a real drift gate |
-| `@assert_credstore` | `# @assert_credstore <service> [@<target>]` | Assert the credential store is `0700`/`0600` and holds exactly the keys the unit declares |
+| `@unit` | `# @unit <unit> @<target> [--verify] [--enable] [--restart] [--reload] [--wait] [--wait-active] [--force-start] [--signal SIG] [--timeout SECS]` | Canonical lifecycle verb. `--wait-active` waits for active; standalone `--reload` uses `ExecReload` or `--signal`; service flags select verify/enable/restart/reload, and `--wait` waits for readiness. |
+| `@assert` | `# @assert <unit> [@<target>] [<state>]` / `# @assert <kind> <args…> [@<target>]` | Assert a unit's `ActiveState` (default `active`) or a check selected by `<kind>`: `health`, `port`, `port-free` (`port_free`), `enabled`, `rendered`, `no-leak` (`no_leak`), `digest`, `credstore`. Kind options are unchanged from the original assertion checks; the target is inherited. Consecutive checks sharing a target merge into one round trip |
 | `@workdir` | `# @workdir [--prefix NAME]` | Declare the run's remote staging directory (`$WORKDIR`). The controller never creates it; the target's copy is removed when the run ends |
-| `@helper` | `# @helper [@<target>] [--source DIR] [--triple T] [--install-path PATH]` | Build, cache, ship, and atomically install the target-side helper. The build is cached by source revision and target triple |
-| `@backup` | `# @backup <path>… @<target> [--keep N] [--seal] [--dir PATH] [--service S]` | Snapshot for rollback, keep the newest `N`, shred the rest. `--seal` encrypts with the host key. The "no plaintext left behind" guarantee is structural |
 | `@install` | `# @install <src> -> <dst> @<target> [--mode M] [--owner U:G] [--dir-mode M]` | Install on the target **atomically** (write beside the destination, then rename) |
-| `@credstore` | `# @credstore <service> @<target> [--require KEY,…]` | Seal the credential store and check it against the unit's declared keys |
-| `@service` | `# @service <unit> @<target> [--enable] [--restart] [--reload] [--wait] [--verify] [--force-start]` | Drive the unit's lifecycle. `--restart` restarts a unit that was **running** and leaves a stopped unit alone |
-| `@unit_inventory` | `# @unit_inventory [@<target>]` | List the units installed on the target. A report, not a gate |
-| `@release` | `# @release <owner/repo> @<target> --installed-cmd CMD --asset PATTERN --to DIR [--base-url URL] [--sha256 HEX]` | Track a GitHub release: resolve the newest tag, download the matching asset only on drift, install atomically. `{tag}` = `v`-prefixed tag, `{version}` = tag without `v`. A bare-binary `CMD` is probed with the version-flag chain. `--base-url` overrides the download host for vendor CDNs and must be `https`. `--sha256` verifies the downloaded asset before extraction |
-| `@build` | `# @build <repo-url> @<target> --ref REF --build CMD --artifacts A… --install-dirs D… [--prep CMD] [--workdir DIR] [--units U…] [--version-flag F] [--min-free-gb N] [--allow-branch]` | Build a pinned ref from source on the target: fetch, build natively, probe the fresh binary, back up, install atomically, restart only running units, roll back on restart failure. `REF` must be a 4–40 character commit id; a branch or tag requires `--allow-branch` because it can move. Artifacts support `path=name` renames. `--workdir` builds inside an existing checkout instead of a fresh clone (for workspaces with cross-repo path deps); no `--force` there |
-| `@toolchain` | `# @toolchain <tool,…> @<target>` | Update language toolchains (`os`, `aur`, `rustup`, `cargo`, `go`, `npm`, `pipx`, `uv`, `foundry`, `proto`, `gh`). Per-tool quirks (no-sudo AUR, `uv --all`, anvil-aware foundry) are owned by the runner |
-| `@image` | `# @image <image…> @<target> [--prune]` | Pull container images, compare digests, report MOVED/SAME/FAIL. Runtime auto-detected (podman, then docker) |
+| `@recipe` | `# @recipe <name> <args…>` | Canonical high-level spelling for `toolchain`, `image`, `backup`, `credstore`, `helper`, `release`, and `build` |
+
+Unit inventory is a target-side report, not a deploy step: run
+`shellflow host inventory` on the host. It is intentionally absent from the
+playbook DSL so a report cannot become a deployment gate by accident.
 
 Behavioral rules to remember:
 
@@ -584,9 +572,9 @@ Expected output on the target:
 --- secret-app ---
 LOG_LEVEL=info
 
-  API_KEY=sk-p...7890 (len=24)
-  API_SECRET=ss-p...6789 (len=24)
-  DB_PASSWORD=db-p...024! (len=20)
+  API_KEY=demo...real (len=21)
+  API_SECRET=demo...real (len=25)
+  DB_PASSWORD=demo...real (len=25)
 
 All secrets present. App is ready.
 ```

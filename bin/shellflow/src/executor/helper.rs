@@ -1,5 +1,5 @@
-//! The target-side systemd helper protocol: the commands a `@wait_active` or
-//! `@reload` step sends, the state lines it reads back, and the exit-code
+//! The target-side systemd helper protocol: the commands a `@unit` with `--wait-active` or
+//! `@unit` with `--reload` step sends, the state lines it reads back, and the exit-code
 //! vocabulary those helpers answer with.
 //!
 //! These used to live in `remote.rs` next to the step dispatcher, which is how
@@ -14,7 +14,7 @@
 use super::{HostOutcome, stream};
 
 /// Default wait budget in seconds when neither `@timeout` nor `--timeout`
-/// bounds a `@wait_active` step (slow starters: substrate nodes, JVMs,
+/// bounds a `@unit` with `--wait-active` step (slow starters: substrate nodes, JVMs,
 /// container image pulls).
 pub(super) const DEFAULT_WAIT_SECS: u64 = 300;
 
@@ -125,8 +125,8 @@ impl HelperVerb {
 /// The operator-facing wording of one helper exit code.
 ///
 /// This is the target-side protocol in [`crate::exit::helper`]. It used to be
-/// spelled out four times — the ssh ladder of `@reload`, the ssh ladder of
-/// `@wait_active`, and the two muxy `explain_exit` closures — and the copies
+/// spelled out four times — the ssh ladder of `@unit` with `--reload`, the ssh ladder of
+/// `@unit` with `--wait-active`, and the two muxy `explain_exit` closures — and the copies
 /// had already drifted (`4` read "did not finish reloading" in one place and
 /// "not ready" in another, for the same condition).
 fn helper_note(code: i32, unit: &str, verb: HelperVerb, budget_secs: u64) -> Option<String> {
@@ -170,7 +170,7 @@ pub(super) fn wait_explain(unit: &str, secs: u64) -> super::muxy::ExplainExit {
     std::sync::Arc::new(move |code: i32| helper_note(code, &unit, HelperVerb::Wait, secs))
 }
 
-/// The exit-code vocabulary of a `@reload` helper, for the muxy path.
+/// The exit-code vocabulary of a `@unit` with `--reload` helper, for the muxy path.
 #[cfg(feature = "muxy")]
 pub(super) fn reload_explain(unit: &str, secs: u64) -> super::muxy::ExplainExit {
     let unit = unit.to_string();

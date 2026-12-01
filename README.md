@@ -189,26 +189,31 @@ lines belong to the current block.
 | `@timeout` | `# @timeout <seconds>` | Per-step timeout for the next block |
 | `@name` | `# @name <label>` | Name the next block (for `--only`/`--skip` and reporting) |
 | `@only_if` | `# @only_if <command>` | Skip the next block where `<command>` fails |
-| `@wait_active` | `# @wait_active <unit> @<target> [--timeout SECS]` | Poll `systemctl is-active <unit>` until the unit reports active or the budget expires (default 300s). Replaces hand-rolled `for/sleep/ss` loops; a timeout is a script-class failure |
-| `@assert` | `# @assert <unit> [@<target>] [<state>]` | Assert the unit's `ActiveState` on the target (default state `active`). The target is inherited from the previous step when it is not given. A failed assertion fails the step |
-| `@assert_health` | `# @assert_health <url> [@<target>] [--expect CODES] [--method M] [--body D] [--header H]` | Assert that the URL answers with an accepted HTTP status (any 2xx/3xx by default; `--expect 200,204` or `--expect 2xx,3xx,4xx` to narrow). `--method`/`--body`/`--header` cover endpoints that only answer POST. The probe **waits** (up to the step's timeout) — a service that was just started needs a moment. The target is inherited from the previous step |
-| `@assert_port` | `# @assert_port <port>[,<port>…] [@<target>] [--udp]` | Assert that the ports are listening on the target, waiting up to the step's timeout. Replaces the hand-rolled `for i in $(seq 1 12); do ss … ; sleep 5; done` loops. `--udp` checks the UDP sockets |
-| `@assert_rendered` | `# @assert_rendered <path> [@<target>]` | Assert that the file exists and holds no unexpanded `${…}` placeholder — a rendered config that still carries a placeholder was never rendered |
-| `@assert_no_leak` | `# @assert_no_leak <unit> [@<target>] [--lines N]` | Assert that no credential **value** of the unit's store appears in its journal, its command line, or its environment. Value-based: the target-side helper decrypts the store and compares, so no per-service regular expression is needed and the plaintext never reaches the script or the log |
-| `@assert_digest` | `# @assert_digest <path> [@<target>] [--sha256 HEX] [--local PATH]` | Assert that the file matches a digest or the controller's copy of it — a real drift gate |
-| `@assert_credstore` | `# @assert_credstore <service> [@<target>]` | Assert that the credential store exists, is `0700`/`0600`, and holds exactly the keys the unit declares |
+| `@unit` | `# @unit <unit> @<target> [--verify] [--enable] [--restart] [--reload] [--wait] [--wait-active] [--force-start] [--signal SIG] [--timeout SECS]` | Canonical lifecycle verb. `--wait-active` waits for `ActiveState=active`; a standalone `--reload` uses `ExecReload` or `--signal`; service flags select verify/enable/restart/reload and `--wait` waits for readiness. |
+| `@assert` | `# @assert <unit> [@<target>] [<state>]` / `# @assert <kind> <args…> [@<target>]` | Assert a unit's `ActiveState` (default `active`) or a check selected by `<kind>`: `health`, `port`, `port-free`, `enabled`, `rendered`, `no-leak`, `digest`, `credstore`. Kind options are unchanged from the original assertion checks; the target is inherited. A failed assertion fails the step |
 | `@workdir` | `# @workdir [--prefix NAME]` | Declare the run's remote staging directory (`$WORKDIR`). The controller never creates it, and the target's copy is removed when the run ends |
-| `@helper` | `# @helper [@<target>] [--source DIR] [--triple T] [--install-path PATH]` | Build, cache, ship, and atomically install the target-side helper. The build is cached by source revision and target triple, so the second service reuses the first one's build |
-| `@backup` | `# @backup <path>… @<target> [--keep N] [--seal] [--dir PATH] [--service S]` | Snapshot the paths for rollback, keep the newest `N`, shred the rest. `--seal` encrypts the snapshot with the host key. The "no plaintext left behind" guarantee is structural — the helper checks the files it wrote |
 | `@install` | `# @install <src> -> <dst> @<target> [--mode M] [--owner U:G] [--dir-mode M]` | Install a file on the target **atomically** (write beside the destination, then rename), so a reader never sees a half-written unit file |
-| `@credstore` | `# @credstore <service> @<target> [--require KEY,…]` | Seal the service's credential store and check it against the keys the unit declares |
-| `@service` | `# @service <unit> @<target> [--enable] [--restart] [--reload] [--wait] [--verify] [--force-start]` | Drive the unit's lifecycle. `--restart` restarts a unit that was **running** and leaves a unit that was not running alone (restarting an inactive unit *starts* it) |
-| `@unit_inventory` | `# @unit_inventory [@<target>]` | List the units installed on the target. A report, not a gate |
+| `@recipe` | `# @recipe <name> <args…>` | Canonical high-level spelling for `toolchain`, `image`, `backup`, `credstore`, `helper`, `release`, and `build` |
+
+Unit inventory is a target-side report, not a deploy step: run
+`shellflow host inventory` on the host (the same command the helper uses).
+It is intentionally not part of the playbook DSL, so a report cannot become a
+deployment gate by accident.
 
 Consecutive assertions that share a target are **one** step: the whole group
 travels in a single SSH round trip, and the operator sees which condition
 failed. A *named* assertion (`@name`) is its own step, so it can be selected
 on its own with `--only`.
+
+Canonical assertion kinds are `@assert health`, `@assert port`,
+`@assert port-free`, `@assert enabled`, `@assert rendered`, `@assert no-leak`,
+`@assert digest`, and `@assert credstore`. Kind-specific options are unchanged;
+`port_free` and `no_leak` are accepted as spelling variants. Health takes
+`--expect`, `--method`, `--body`, and `--header`; port
+takes `--udp`; enabled takes the expected boot state; no-leak takes `--lines`;
+digest takes `--sha256` or `--local`. A unit whose bare name is a kind word is
+asserted with its `.service` suffix (for example
+`@assert health.service active @api`).
 
 The path/URL of an assertion may name a captured variable
 (`/run/${SVC}/config.toml`): it is resolved from the run state, exactly like
@@ -536,9 +541,9 @@ Expected output on the target:
 --- secret-app ---
 LOG_LEVEL=info
 
-  API_KEY=sk-p...7890 (len=24)
-  API_SECRET=ss-p...6789 (len=24)
-  DB_PASSWORD=db-p...024! (len=20)
+  API_KEY=demo...real (len=21)
+  API_SECRET=demo...real (len=25)
+  DB_PASSWORD=demo...real (len=25)
 
 All secrets present. App is ready.
 ```
@@ -573,10 +578,17 @@ shellflow examples/secret-app/deploy.sh
 ```
 
 [`playbooks/deploy.sh`](playbooks/deploy.sh) is a runnable playbook that
-exercises every DSL feature against real `~/.ssh/config` hosts (`web1` and
-`api`) — read-only system facts and `/tmp`-confined changes, with parallel
-fan-out, guards, timeouts, env passthrough, and secret masking. See
-[`docs/design.md`](docs/design.md) for the full design.
+exercises the core execution path against real `~/.ssh/config` hosts (`web1`
+and `api`) — read-only system facts and `/tmp`-confined changes, with parallel
+fan-out, guards, timeouts, env passthrough, and secret masking.
+[`examples/all-dsl.sh`](examples/all-dsl.sh) is the concise single-file
+reference for every current directive; validate it without touching a host:
+
+```bash
+shellflow --local --check examples/all-dsl.sh
+```
+
+See [`docs/design.md`](docs/design.md) for the full design.
 
 ## Development
 

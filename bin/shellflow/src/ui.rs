@@ -906,7 +906,8 @@ mod tests {
         colored::control::set_override(false);
         super::install_masks(Vec::new(), Vec::new());
         assert!(
-            super::redact("the value is demo-not-a-real-password").contains("demo-not-a-real-password"),
+            super::redact("the value is demo-not-a-real-password")
+                .contains("demo-not-a-real-password"),
             "unregistered values are not masked"
         );
         super::extend_masks(vec!["demo-not-a-real-password".to_string()], Vec::new());

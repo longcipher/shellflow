@@ -12,7 +12,7 @@
 
 - `shellflow` is a shell-native, agentless automation CLI: it drives a plain Bash script whose blocks are delimited by `# @` comment directives, over the system `ssh`/`rsync`/`scp`/`bash`. Targets need only `bash`; there is no agent, no SSH library and no YAML.
 - `crates/shellflow-dsl` owns the directive scanner and the plan model, `crates/shellflow-core` the templating and exported-variable handling, `crates/shellflow-secrets` the `age`-encrypted secret store (the only crate that touches `age`), `crates/shellflow-muxy` the optional native transport, `crates/shellflow-text` the shared shell-text rules (the zero-dependency leaf), and `bin/shellflow` the CLI, executors and service management.
-- `examples/env-app` and `examples/secret-app` are `publish = false` demo targets; `playbooks/deploy.sh` exercises every DSL feature against the `web1`/`api` hosts from `~/.ssh/config`; `SKILL.md` is the agent-facing skill; `docs/design.md` holds the architecture (Part I DSL/engine, Part II `S1`-`S12` secrets).
+- `examples/env-app` and `examples/secret-app` are `publish = false` demo targets; `playbooks/deploy.sh` exercises the core execution path against the `web1`/`api` hosts from `~/.ssh/config`; `examples/all-dsl.sh` covers every DSL directive; `SKILL.md` is the agent-facing skill; `docs/design.md` holds the architecture (Part I DSL/engine, Part II `S1`-`S12` secrets).
 - English only in code, comments, docs, and commit messages.
 
 ## Execution

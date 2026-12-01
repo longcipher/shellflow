@@ -91,12 +91,12 @@ pub(super) struct PipedArgs<'a> {
     pub cancel: Cancel,
     /// Discard the child's output instead of forwarding it.
     ///
-    /// Used by the `@wait_active` poll, whose verdict is the child's exit
+    /// Used by the `@unit` with `--wait-active` poll, whose verdict is the child's exit
     /// status and whose per-poll output would only be noise.
     pub quiet: bool,
     /// Interpret the child's output instead of forwarding it raw.
     ///
-    /// The `@wait_active` step uses this: the target-side helper streams one
+    /// The `@unit` with `--wait-active` step uses this: the target-side helper streams one
     /// machine-readable state line per poll, and the collector turns those
     /// into a progress line for the operator (the service's own `STATUS=`
     /// text, when it publishes one). Lines the collector does not recognise

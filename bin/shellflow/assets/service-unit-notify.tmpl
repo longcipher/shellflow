@@ -29,7 +29,7 @@ ExecStartPre=/usr/local/bin/shellflow cred-env render /opt/__SVC__/etc/__SVC__.j
 ExecStart=/usr/local/bin/shellflow cred-env exec /opt/__SVC__/bin/__SVC__
 
 # Graceful reload. Declaring ExecReload= is what lets
-# `# @reload __SVC__ @<host> --wait` hand the service over instead of
+# `# @unit __SVC__ @<host> --reload --wait` hand the service over instead of
 # restarting it — a restart drops the connections a reload preserves.
 # The service must handle the signal (SIGHUP by default).
 ExecReload=/bin/kill -HUP $MAINPID

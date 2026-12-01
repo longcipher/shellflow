@@ -3,7 +3,9 @@
 > Status: **completed retrospective** — every phase below shipped (see §0). Read
 > it as the record of how the tool got here, not as a backlog; open work lives
 > in `docs/design.md` and the issue tracker. The one exception is called out
-> inline (§11, explicit non-goals).
+> inline (§11, explicit non-goals). Directive names in this document predate the
+> canonical `@assert`/`@unit`/`@recipe` surface; see `docs/design.md` for the
+> current spelling.
 > Date: 2026-10-22.
 > Scope: how a private multi-host deployment repo uses ShellFlow, what that
 > usage exposes in the tool, and which changes let the playbooks shrink, the
@@ -24,9 +26,9 @@ missed).
 
 | Area | State | Notes |
 |---|---|---|
-| **DSL** | done | `@service`, `@install`, `@backup`, `@credstore`, `@assert_no_leak`, `@assert_digest`, `@assert_credstore`, `@unit_inventory`, `@helper`, `@workdir` all parse, plan, and validate. New plan types: `ServiceStep`, `InstallStep`, `BackupStep`, `CredstoreStep`, `UnitInventoryStep`, `HelperStep`, `Workdir`; new assertions: `NoLeak`, `Digest`, `Credstore`. |
+| **DSL** | done | `@unit`, `@install`, `@recipe backup`, `@recipe credstore`, `@assert no-leak`, `@assert digest`, `@assert credstore`, `shellflow host inventory`, `@recipe helper`, `@workdir` all parse, plan, and validate. The current plan IR is `ExecStep`, `UnitStep`, `AssertStep`, `TransferStep`, and `Recipe`; recipes cover backup, credstore, helper, release, build, toolchain, and image. |
 | **Target-side helper** | done | `shellflow host <verb>`: `service`, `install`, `backup`, `credstore`, `assert-no-leak`, `assert-digest`, `assert-credstore`, `inventory`. `shellflow systemd exec` (the readiness supervisor) and `shellflow systemd watchdog` (the keepalive). |
-| **Executor** | done | The new steps run through the helper in **one** SSH round trip per host, with the `@secrets` values in the command's environment. `@helper` builds the target binary, caches it by source revision and target triple, ships it, and installs it atomically. `@workdir` publishes the **remote** staging directory; the controller creates nothing, and the target's copy is removed when the run ends. |
+| **Executor** | done | The new steps run through the helper in **one** SSH round trip per host, with the `@secrets` values in the command's environment. `@recipe helper` builds the target binary, caches it by source revision and target triple, ships it, and installs it atomically. `@workdir` publishes the **remote** staging directory; the controller creates nothing, and the target's copy is removed when the run ends. |
 | **Guard folding** | done | `@only_if` runs *inside* the payload: one SSH round trip per guarded step instead of two. A failing guard still skips the block (exit code 42). |
 | **`--ssh-reuse`** | done | On by default (`--no-ssh-reuse` turns it off). `ControlMaster=auto` is safe by construction: OpenSSH replaces a dead control socket. |
 | **Parallel fleet queries** | done | `service status` queries every host concurrently instead of one handshake after another. |
@@ -45,12 +47,12 @@ missed).
 ShellFlow has already done the hard part: the DSL, the secret pipeline
 (`age` → `systemd-creds` → per-service credstore → tmpfs → `cred-env`), the
 target-side helper, and the first generation of assertion primitives
-(`@assert*`, `service check|diff|manifest|verify|status`) all work and are in
+(`@assert`, `service check|diff|manifest|verify|status`) all work and are in
 daily use.
 
 What has *not* happened is the second half of the migration. The `infra`
 playbooks are still ~70% duplicated Bash, and the parts that were migrated were
-migrated **ad hoc** — 15 playbooks use `@assert_rendered` correctly, 5 more
+migrated **ad hoc** — 15 playbooks use `@assert rendered` correctly, 5 more
 hand-roll the same check and get it wrong, and 50 playbooks still hand-roll
 `systemctl restart` + `sleep` + `is-active`. Meanwhile the tooling gaps that
 the duplication exposes (no atomic install, no rollback, no real drift gate, a
@@ -90,8 +92,8 @@ Three structural facts drive every recommendation below.
 
 The recommendation is therefore not "add more features". It is:
 
-- **Promote the repeated blocks into typed DSL primitives** (`@service`,
-  `@backup`, `@install`, `@credstore`, `@assert_no_leak`, …) so that the
+- **Promote the repeated blocks into typed DSL primitives** (`@unit`,
+  `@recipe backup`, `@install`, `@recipe credstore`, `@assert no-leak`, …) so that the
   primitive's Rust implementation, not the Bash, owns the correctness of the
   operation.
 - **Give those primitives the guarantees the Bash never had**: atomic installs,
@@ -122,12 +124,12 @@ names are omitted from the public copy):
 | `@export` | most | run-state plumbing |
 | `@timeout` | most | |
 | `@name` | most | |
-| `@assert_port` | some | more playbooks hand-roll it |
-| `@assert_health` | some | more hand-roll `curl` |
-| `@assert_rendered` | some | more hand-roll it **wrongly** |
-| `@wait_active` | few | more hand-roll poll loops |
+| `@assert port` | some | more playbooks hand-roll it |
+| `@assert health` | some | more hand-roll `curl` |
+| `@assert rendered` | some | more hand-roll it **wrongly** |
+| `@unit` (`--wait-active`) | few | more hand-roll poll loops |
 | `@assert` (unit state) | rare | many hand-roll `is-active` |
-| `@reload` | unused | |
+| `@unit` (`--reload`) | unused | |
 | `@only_if` | unused | implemented in the DSL, never used here |
 
 The shape is clear: the primitives that were introduced in 0.3.x are being
@@ -172,7 +174,7 @@ Per step, per host, from `bin/shellflow/src/executor/`:
 | Remote block with `@only_if` | **2** (guard is a separate SSH) |
 | Copy | 1 probe + 1 rsync per transfer group |
 | `@assert` group | 1 (one framed batch) |
-| `@wait_active` | 1 (the whole poll loop runs on the target) |
+| `@unit` (`--wait-active`) | 1 (the whole poll loop runs on the target) |
 | `service check` | 1 (8 queries batched) |
 | `service status` | **1 per host, strictly sequential** |
 
@@ -232,7 +234,7 @@ playbooks/deploy-reconcile.sh:108  /run/reconcile/exchange_host.toml
 All five use `if sudo grep -E '\$\{[A-Z_]+\}' <path> 2>/dev/null; then`.
 `grep` on a missing file exits 2 with no output, so the branch is not taken and
 the check **passes**. These cover tunnel credentials, a KV password, and live
-exchange credentials. `@assert_rendered` already reports "file missing or
+exchange credentials. `@assert rendered` already reports "file missing or
 placeholders remain" correctly.
 
 ### P-3 — Deploys that start units that were deliberately stopped (50 playbooks)
@@ -366,14 +368,14 @@ primitives follow: **the primitive owns the correctness of the operation**, so
 the failure mode is a Rust error, not a Bash pipeline that happens to look
 right.
 
-### 4.1 `@service <unit> @<target> [--enable] [--restart] [--reload] [--wait] [--verify] [--force-start]`
+### 4.1 `@unit <unit> @<target> [--enable] [--restart] [--reload] [--wait] [--verify] [--force-start]`
 
 Replaces the `systemd-analyze verify` → `daemon-reload` → `enable` →
 `restart` → `is-active` quintet (57 / 57 / 51 / 50 / 38 playbooks).
 
 ```
 # @name enable-start
-# @service dufs.service @api --enable --restart --wait --verify
+# @unit dufs.service @api --enable --restart --wait --verify
 ```
 
 Rust semantics:
@@ -391,12 +393,12 @@ Rust semantics:
 
 Removes ~8 lines from every playbook and the `sudo systemctl` surface entirely.
 
-### 4.2 `@backup <path>… @<target> [--keep N] [--seal] [--dir <path>]`
+### 4.2 `@recipe backup <path>… @<target> [--keep N] [--seal] [--dir <path>]`
 
 Replaces the 35-line backup → assert → prune block (55 playbooks).
 
 ```
-# @backup /etc/systemd/system/dufs.service /home/<user>/data/.dufs/config.yaml @api --keep 5 --seal
+# @recipe backup /etc/systemd/system/dufs.service /home/<user>/data/.dufs/config.yaml @api --keep 5 --seal
 ```
 
 - Copies each existing path into `/root/<svc>-backup-<ts>/`.
@@ -420,7 +422,7 @@ Replaces the 62 `sudo install -m …` call sites and fixes P-4.
   config into a directory they never created — `docs/shellflow-migration-plan.md`
   §15.5).
 
-### 4.4 `@credstore <svc> @<target> [--require <key>…]`
+### 4.4 `@recipe credstore <svc> @<target> [--require <key>…]`
 
 Replaces the hand-written `shellflow cred-env credstore-install "${SVC}"`
 (33 playbooks) and adds the check that does not exist today:
@@ -433,7 +435,7 @@ Replaces the hand-written `shellflow cred-env credstore-install "${SVC}"`
   deployment-time failure with a clear message.
 - Asserts `0700` on the store directory and `0600` on each key.
 
-### 4.5 `@assert_no_leak <unit> @<target> [--lines N]`
+### 4.5 `@assert no-leak <unit> @<target> [--lines N]`
 
 Replaces the 29 per-service journal leak greps.
 
@@ -454,7 +456,7 @@ This also fixes `ops-security-audit.sh:172`, which currently pipes the
 plaintext credential into `grep`'s **argv**, where it is visible in `ps` to
 any user on the host for the duration of the grep.
 
-### 4.6 `@assert_digest <path> @<target> [--sha256 <hex>]`
+### 4.6 `@assert digest <path> @<target> [--sha256 <hex>]`
 
 Real drift detection. `deploy-proxy.sh:202` prints an md5 that nothing
 compares against:
@@ -469,7 +471,7 @@ they are not reachable from a playbook step, so the check is advisory. This
 makes the comparison a gate, and can compare the target against the
 **controller's** copy of the repo file, which is what "drift" actually means.
 
-### 4.7 `@unit_inventory @<target>` / `@assert_managed @<target>`
+### 4.7 `shellflow host inventory`
 
 `ops-healthcheck.sh:106` computes "unmanaged units" by scanning
 `/etc/systemd/system/*.service` and subtracting the repo list. It misses
@@ -495,12 +497,12 @@ The `shellflow-core` crate already has a `CaptureFile` drop-guard
 (`executor/local.rs:125`) for exactly this pattern; the workdir needs the same
 discipline.
 
-### 4.9 `@helper` — build once, cache, ship
+### 4.9 `@recipe helper` — build once, cache, ship
 
 Replaces the 57 cross-compile blocks.
 
 ```
-# @helper @api
+# @recipe helper @api
 ```
 
 - Resolves the source tree from a repository-level config file instead of a
@@ -516,19 +518,19 @@ This removes the single largest wall-clock cost in the current deploy loop
 
 ### 4.10 `@rollback @<target> [--from <backup-dir>]`
 
-The missing half of P-5. Because `@backup` is implemented in Rust, it knows
+The missing half of P-5. Because `@recipe backup` is implemented in Rust, it knows
 the manifest of what it snapshotted, so restoring is a first-class operation
 rather than a set of shell incantations copied 51 times.
 
-A natural follow-on: a `--rollback-on-failure` mode on `@service`, so that a
+A natural follow-on: a `--rollback-on-failure` mode on `@unit`, so that a
 deploy that fails verification restores the previous unit/binary automatically
 and reports the rollback.
 
-### 4.11 `@assert_rendered` — already exists; use it everywhere
+### 4.11 `@assert rendered` — already exists; use it everywhere
 
 No new primitive. It is a **migration** item: replace the five hand-rolled
 placeholder checks in §3/P-2. The playbook already documents the rule
-(`docs/shellflow-migration-plan.md` §22.4: *"use `@assert_rendered`; do not
+(`docs/shellflow-migration-plan.md` §22.4: *"use `@assert rendered`; do not
 write `grep … 2>/dev/null`"*) — it was just never applied to the other five
 playbooks.
 
@@ -572,7 +574,7 @@ with `Type=notify` on the unit. The supervisor:
 - optionally pings `WatchdogSec=` on the child's behalf (`NotifyAccess=all`),
 - reaps the child and never leaves a zombie.
 
-This turns "active" into "ready", makes `@wait_active` meaningful for 66
+This turns "active" into "ready", makes `@unit` with `--wait-active` meaningful for 66
 units instead of 1, and removes the `sleep`-based guesswork from every
 playbook. It is the single change that most directly serves "make the service
 run more reliably".
@@ -664,7 +666,7 @@ one place that bypasses this model and should be brought in line.
 
 The existing systemd work is genuinely good and already landed: the target-side
 helper (`shellflow systemd notify|wait|reload|status|watch|transient`), the
-notify-aware `@wait_active`, the `@reload` directive, the `service check`
+notify-aware `@unit` wait, the `@unit` reload mode, the `service check`
 notify/readiness rules, and the optional D-Bus feature. The migration plan's
 §15 lists these as phases 1–6 and they are all present.
 
@@ -703,7 +705,7 @@ ShellFlow:
 ## 8. Migration sequence
 
 The `infra` side has a working convention already: *"the assertion primitives
-landed in 0.3.1"* and *"use `@assert_rendered`; do not write `grep … 2>/dev/null`"*
+landed in 0.3.1"* and *"use `@assert rendered`; do not write `grep … 2>/dev/null`"*
 (`docs/shellflow-migration-plan.md` §22). The problem is that the convention
 has no enforcement and no definition of done.
 
@@ -714,7 +716,7 @@ found).**
    There is no `fail D` in the script (section D records `LEAK`, not `FAIL`), so
    the count was always zero and section C reported *"no hardcoded secrets"*
    even when it had just found some.
-2. The five hand-rolled placeholder checks (§3/P-2) are now `@assert_rendered`
+2. The five hand-rolled placeholder checks (§3/P-2) are now `@assert rendered`
    — in `deploy-indexer.sh`, `deploy-tunnel.sh`,
    `deploy-tunnel-log.sh`, `deploy-cache.sh` and
    `deploy-reconcile.sh`. The old spelling passed on a file that was
@@ -725,20 +727,20 @@ found).**
    rendered configuration lives under `/run/<unit>/`. systemd recreates a
    runtime directory on every start, so a shared one meant that one unit's
    restart wiped the others' rendered files.
-4. The security assertions in the remote blocks became `@assert*` primitives,
+4. The security assertions in the remote blocks became `@assert` primitives,
    which fail closed — the `set -o pipefail` variant was not needed.
 5. The unconditional `systemctl restart` in the 50 affected playbooks is gone:
-   the `@service` primitive restarts a unit **only when it was running**
+   the `@unit` primitive restarts a unit **only when it was running**
    (`host.rs`: `was_active`), and leaves a unit the operator keeps stopped
    stopped.
 
 **Phase 1 — the primitives with the highest duplication payoff.**
-`@service`, `@install`, `@backup`, `@credstore`. These four remove the bulk of
+`@unit`, `@install`, `@recipe backup`, `@recipe credstore`. These four remove the bulk of
 the 51-playbook backup block and the 57-playbook lifecycle block, and they
 carry the atomicity, rollback and fail-closed properties with them.
 
-**Phase 2 — the assertion primitives.** `@assert_no_leak`, `@assert_digest`,
-`@assert_credstore`, `@unit_inventory`. These replace 29 regex-based leak
+**Phase 2 — the assertion primitives.** `@assert no-leak`, `@assert digest`,
+`@assert credstore`, `shellflow host inventory`. These replace 29 regex-based leak
 greps and the hand-rolled inventory logic, and they strengthen the checks
 (value-based rather than shape-based).
 
@@ -775,7 +777,7 @@ verify, 10 of audit. With the primitives above it becomes:
 # @local
 set -eu
 SVC=dufs
-# @helper @api
+# @recipe helper @api
 # @export STAMP,WORKDIR,SVC
 
 # @name ship
@@ -784,21 +786,21 @@ SVC=dufs
 # @name install
 # @remote api
 # @timeout 180
-# @backup /etc/systemd/system/dufs.service /home/<user>/data/.dufs/config.yaml @api --keep 5 --seal
+# @recipe backup /etc/systemd/system/dufs.service /home/<user>/data/.dufs/config.yaml @api --keep 5 --seal
 # @install $WORKDIR/svc/config.yaml.tmpl -> /opt/dufs/etc/config.yaml.tmpl @api --mode 0644
 # @install $WORKDIR/svc/dufs.service -> /etc/systemd/system/dufs.service @api --mode 0644
-# @credstore dufs @api
+# @recipe credstore dufs @api
 
 # @name enable-start
-# @service dufs.service @api --enable --restart --wait --verify
+# @unit dufs.service @api --enable --restart --wait --verify
 
 # @name verify
 # @assert dufs.service @api active
-# @assert_health http://127.0.0.1:5000/ @api --expect 2xx,3xx,4xx
-# @assert_port 5000 @api
-# @assert_rendered /run/dufs/config.yaml @api
-# @assert_no_leak dufs.service @api
-# @assert_credstore dufs @api
+# @assert health http://127.0.0.1:5000/ @api --expect 2xx,3xx,4xx
+# @assert port 5000 @api
+# @assert rendered /run/dufs/config.yaml @api
+# @assert no-leak dufs.service @api
+# @assert credstore dufs @api
 
 # @name audit
 # @local

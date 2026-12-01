@@ -1,7 +1,7 @@
 #!/usr/bin/env shellflow
 
-# shellflow playbook: exercises every DSL feature against the `web1` and
-# `api` servers from ~/.ssh/config.
+# shellflow playbook: exercises the core execution path against the `web1`
+# and `api` servers from ~/.ssh/config.
 #
 #   - @server / @group declarations
 #   - @local + @export cross-step state
@@ -11,6 +11,7 @@
 #
 # All remote commands are read-only (uname, env, date, df) or confined to
 # /tmp so nothing on the servers is modified outside the sandbox dir.
+# For a single-file reference of every directive, see examples/all-dsl.sh.
 
 # === Servers and groups (resolved via ~/.ssh/config Host aliases) ===
 # @server web1     web1

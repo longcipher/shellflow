@@ -1,4 +1,4 @@
-//! The `@build` step: build a pinned ref from source on the target.
+//! The `@recipe build` step: build a pinned ref from source on the target.
 //!
 //! The native-build half of the binary catalog: check out the pinned ref,
 //! build on the target (native glibc, no cross), probe the fresh binary,
@@ -9,7 +9,7 @@
 
 use crate::executor::quote;
 
-/// The remote command for `@build`.
+/// The remote command for `@recipe build`.
 ///
 /// The script is pure shell (no helper verb). It never touches a unit that
 /// was not running (restarting an inactive unit would start it), and a
@@ -171,14 +171,14 @@ mod tests {
         let script = format!("# @server api api\n{directive}\n");
         let plan = shellflow_core::parse_script(&script).expect("the fixture parses");
         match &plan.steps()[0] {
-            shellflow_core::Step::Build(step) => step.clone(),
+            shellflow_core::Step::Recipe(shellflow_core::Recipe::Build(step)) => step.clone(),
             other => panic!("expected a build step, got {other:?}"),
         }
     }
 
     fn sample() -> String {
         build_command(&step(
-            "# @build https://github.com/x/y.git @api --ref abc123 \
+            "# @recipe build https://github.com/x/y.git @api --ref abc123 \
              --build 'cargo build --release -p app' --artifacts target/release/app \
              --install-dirs /opt/app/bin --units app.service --version-flag=--version",
         ))
@@ -215,7 +215,7 @@ mod tests {
         assert!(cmd.contains("--version"), "{cmd}");
         // …and falls back to the flag chain when no flag is declared.
         let noflag = build_command(&step(
-            "# @build https://github.com/x/y.git @api --ref r --allow-branch --build make \
+            "# @recipe build https://github.com/x/y.git @api --ref r --allow-branch --build make \
              --artifacts app --install-dirs /opt/a",
         ));
         assert!(noflag.contains("--version -V -v -version version"), "{noflag}");
@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn build_values_are_quoted() {
         let cmd = build_command(&step(
-            "# @build https://github.com/x/y.git @api --ref 'r; evil' --allow-branch --build make \
+            "# @recipe build https://github.com/x/y.git @api --ref 'r; evil' --allow-branch --build make \
              --artifacts a --install-dirs /opt/a",
         ));
         assert!(cmd.contains("'r; evil'"), "{cmd}");
@@ -239,7 +239,7 @@ mod tests {
     #[test]
     fn build_installs_renamed_artifacts_under_the_new_name() {
         let mut step = step(
-            "# @build https://github.com/bnb-chain/reth.git @api --ref 5710c1f \
+            "# @recipe build https://github.com/bnb-chain/reth.git @api --ref 5710c1f \
              --build 'cargo build --release -p reth' \
              --artifacts target/release/reth=reth-bsc --install-dirs /usr/local/bin \
              --units bsc-reth-testnet.service --version-flag=--version --min-free-gb 20",
