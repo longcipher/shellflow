@@ -235,6 +235,46 @@ fn render_substitutes_values_literally() -> TestResult<()> {
 }
 
 #[test]
+fn render_failure_removes_the_staged_plaintext() -> TestResult<()> {
+    let creds = Creds::new("render-cleanup")?;
+    creds.set("SECRET", "fixture-render-secret")?;
+    let dir = std::env::temp_dir().join(format!("shellflow-render-cleanup-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tmpl = dir.join("svc.tmpl");
+    let out_path = dir.join("svc.out");
+    fs::write(&tmpl, "value=${SECRET}\n").map_err(|e| e.to_string())?;
+
+    // A `mv` that fails is a deterministic stand-in for any `set -e` failure
+    // after `mktemp` staged the rendered plaintext (full `/run`, I/O error):
+    // the EXIT trap must still remove the staging file.
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+    fs::write(bin.join("mv"), "#!/bin/sh\nexit 1\n").map_err(|e| e.to_string())?;
+    fs::set_permissions(bin.join("mv"), fs::Permissions::from_mode(0o755))
+        .map_err(|e| e.to_string())?;
+
+    let mut cmd = Command::new("bash");
+    cmd.arg(asset());
+    cmd.args(["render", tmpl.to_str().expect("utf8 path"), out_path.to_str().expect("utf8 path")]);
+    cmd.env("CREDENTIALS_DIRECTORY", &creds.dir);
+    let path = env::var_os("PATH").unwrap_or_default();
+    cmd.env("PATH", format!("{}:{}", bin.display(), path.to_string_lossy()));
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    assert_ne!(status(&out), 0, "the failing mv must abort the render");
+
+    let leftovers: Vec<String> = fs::read_dir(&dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".cred-env."))
+        .collect();
+    assert!(leftovers.is_empty(), "plaintext staging file left behind: {leftovers:?}");
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
 fn render_fails_closed_on_missing_credential() -> TestResult<()> {
     let creds = Creds::new("render-missing")?;
     creds.set("ZENOH_LISTEN", "tcp/svc.example.com:7447")?;
@@ -417,6 +457,46 @@ fn template_check_resolves_identity_from_env() -> TestResult<()> {
         status(&out),
         0,
         "identity should resolve from the env var: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn template_check_tries_every_identity_in_a_rotation_file() -> TestResult<()> {
+    // A rotation identity file lists the new key first and the old one second.
+    // A file that has not been re-encrypted yet still opens with the second
+    // key, so `template check` must try all of them.
+    let (old_key, env_age, _) = encrypted_env("rotation", "ZENOH_USER=u\n")?;
+    let dir = env_age.parent().expect("parent").to_path_buf();
+    let tmpl = dir.join("svc.json5.tmpl");
+    fs::write(&tmpl, "user: \"${ZENOH_USER}\"\n").map_err(|e| e.to_string())?;
+
+    let new_key = dir.join("new.txt");
+    let out = shellflow()
+        .args(["keys", "generate", "-o"])
+        .arg(&new_key)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert_eq!(status(&out), 0, "keys generate failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let combined = dir.join("combined.txt");
+    let new_text = fs::read_to_string(&new_key).map_err(|e| e.to_string())?;
+    let old_text = fs::read_to_string(&old_key).map_err(|e| e.to_string())?;
+    fs::write(&combined, format!("{new_text}{old_text}")).map_err(|e| e.to_string())?;
+    fs::set_permissions(&combined, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+
+    let out = shellflow()
+        .args(["template", "check", "-i"])
+        .arg(&combined)
+        .arg(&tmpl)
+        .arg(&env_age)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        status(&out),
+        0,
+        "the old key on the second line must still open the file: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     Ok(())
@@ -625,18 +705,20 @@ impl SudoStub {
             format!(
                 r#"#!/usr/bin/env bash
 echo "$*" >> "{}"
-case "$1" in
+args=("$@")
+while [ ${{#args[@]}} -gt 0 ] && [[ "${{args[0]}}" == -* ]]; do args=("${{args[@]:1}}"); done
+case "${{args[0]}}" in
   systemd-creds)
-    out="${{@: -1}}"
+    out="${{args[@]: -1}}"
     mkdir -p "$(dirname "$out")" || exit 1
     cat > "$out" || exit 1
     ;;
   install)
-    for a in "$@"; do d="$a"; done
+    for a in "${{args[@]}}"; do d="$a"; done
     mkdir -p "$d" || exit 1
     ;;
   find)
-    dir="$2"
+    dir="${{args[1]}}"
     find "$dir" -mindepth 1 -delete || exit 1
     ;;
 esac
@@ -889,5 +971,67 @@ fn credstore_install_empty_list_clears_the_store() -> TestResult<()> {
     );
     assert!(!store.join("zenoh").join("OLD").exists(), "the store must be cleared");
     let _ = fs::remove_dir_all(&store);
+    Ok(())
+}
+
+/// `host credstore` must still verify the store after the helper re-executes
+/// itself under sudo. A delegated install used to call `exit(0)` in the parent,
+/// so `--require` and the unit/store comparison were never reached.
+#[test]
+fn host_credstore_verifies_after_self_elevation() -> TestResult<()> {
+    // A root test process could create the real /etc store as a side effect.
+    if nix::unistd::Uid::effective().is_root() {
+        return Ok(());
+    }
+    let base =
+        std::env::temp_dir().join(format!("shellflow-credstore-elevate-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let bin = base.join("bin");
+    fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+    let log = base.join("sudo.log");
+    let log_display = log.display().to_string();
+    // Delegate only the verifier's read-only probes. The elevation call
+    // (`--preserve-env=...`) returns success without running a child: the
+    // parent must continue to verification, not silently succeed.
+    fs::write(
+        bin.join("sudo"),
+        format!(
+            r#"#!/bin/bash
+echo "$*" >> "{log_display}"
+args=("$@")
+while [ ${{#args[@]}} -gt 0 ] && [[ "${{args[0]}}" == -* ]]; do args=("${{args[@]:1}}"); done
+case "${{args[0]}}" in
+  test) exec "$(type -P test)" "${{args[@]:1}}" ;;
+  ls)   exec "$(type -P ls)" "${{args[@]:1}}" ;;
+esac
+exit 0
+"#
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    fs::set_permissions(bin.join("sudo"), fs::Permissions::from_mode(0o755))
+        .map_err(|e| e.to_string())?;
+
+    let path = env::var_os("PATH").unwrap_or_default();
+    let out = shellflow()
+        .arg("host")
+        .arg("credstore")
+        .arg("myapp")
+        .arg("--require")
+        .arg("TOKEN")
+        .env("PATH", format!("{}:{}", bin.display(), path.to_string_lossy()))
+        .env("LT_SECRET_KEYS", "TOKEN")
+        .env("TOKEN", "fixture-token-value")
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(status(&out), 0, "a missing store must fail: {text} {stderr}");
+    assert!(
+        text.contains("does not exist") || stderr.contains("does not exist"),
+        "the verifier must run after elevation: stdout={text} stderr={stderr}"
+    );
+    assert!(log.exists(), "sudo should have seen the elevation call");
+    let _ = fs::remove_dir_all(&base);
     Ok(())
 }

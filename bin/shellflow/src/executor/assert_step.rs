@@ -259,10 +259,21 @@ fn command_for(check: &Assertion, step_timeout: Option<u64>) -> String {
                 .iter()
                 .map(|port| {
                     format!(
-                        "if ss -ltn 2>/dev/null | grep -qE \":${{p}}[[:space:]]\"; then \
-                         echo 'port {port} is occupied:'; \
-                         sfw_occupant {port}; false; \
-                         else echo 'port {port} is free'; fi"
+                        "if ! command -v ss >/dev/null 2>&1 || ! command -v grep >/dev/null 2>&1; then \
+                         echo 'ss and grep are required for @assert_port_free'; false; \
+                         elif ! sfw_ss_out=$(ss -ltn 2>/dev/null); then \
+                         echo 'ss failed for @assert_port_free'; false; \
+                         else \
+                         if printf '%s\\n' \"$sfw_ss_out\" | grep -qE \":{port}[[:space:]]\"; then \
+                         rc=0; else rc=$?; fi; \
+                         if [ \"$rc\" -eq 0 ]; then \
+                         echo 'port {port} is occupied:'; sfw_occupant {port}; false; \
+                         elif [ \"$rc\" -eq 1 ]; then \
+                         echo 'port {port} is free'; \
+                         else \
+                         echo 'grep failed for @assert_port_free'; false; \
+                         fi; \
+                         fi"
                     )
                 })
                 .collect();
@@ -632,5 +643,90 @@ mod tests {
     fn port_free_checks_only_match_listening_sockets() {
         let cmd = command_for(&Assertion::PortFree { ports: vec![8080] }, Some(10));
         assert!(!cmd.contains("-tan"), "{cmd}");
+    }
+
+    #[test]
+    fn a_port_free_check_tests_the_declared_port_and_fails_closed() {
+        let cmd = command_for(&Assertion::PortFree { ports: vec![3000] }, Some(10));
+        assert!(cmd.contains(":3000[[:space:]]"), "{cmd}");
+        assert!(!cmd.contains("if ss -ltn 2>/dev/null | grep -qE \":${p}[[:space:]]\""), "{cmd}");
+        assert!(cmd.contains("command -v ss"), "{cmd}");
+        assert!(cmd.contains("command -v grep"), "{cmd}");
+        assert!(cmd.contains("ss failed"), "{cmd}");
+        assert!(cmd.contains("grep failed"), "{cmd}");
+    }
+
+    #[cfg(unix)]
+    fn write_stub(dir: &std::path::Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write stub");
+        let mut perms = std::fs::metadata(&path).expect("stub metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod stub");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_port_free_check_fails_closed_when_ss_is_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cmd = command_for(&Assertion::PortFree { ports: vec![3000] }, Some(10));
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("set -eu; {cmd}"))
+            .env("PATH", dir.path())
+            .output()
+            .expect("run generated check");
+        assert!(!output.status.success(), "missing ss must fail the check: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("ss and grep are required"), "{stdout}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_port_free_check_uses_the_declared_port() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_stub(
+            dir.path(),
+            "ss",
+            "#!/bin/sh\nprintf '%s\\n' 'LISTEN 0 128 0.0.0.0:3000 0.0.0.0:*'\n",
+        );
+        write_stub(dir.path(), "nft", "#!/bin/sh\nexit 0\n");
+        write_stub(dir.path(), "podman", "#!/bin/sh\nexit 0\n");
+        let path =
+            format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
+        let cmd = command_for(&Assertion::PortFree { ports: vec![3000] }, Some(10));
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("set -eu; {cmd}"))
+            .env("PATH", path)
+            .output()
+            .expect("run generated check");
+        assert!(!output.status.success(), "an occupied port must fail the check: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("port 3000 is occupied"), "{stdout}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_port_free_check_reports_a_free_port() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_stub(
+            dir.path(),
+            "ss",
+            "#!/bin/sh\nprintf '%s\\n' 'LISTEN 0 128 0.0.0.0:4000 0.0.0.0:*'\n",
+        );
+        let path =
+            format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
+        let cmd = command_for(&Assertion::PortFree { ports: vec![3000] }, Some(10));
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("set -eu; {cmd}"))
+            .env("PATH", path)
+            .output()
+            .expect("run generated check");
+        assert!(output.status.success(), "a free port must pass the check: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("port 3000 is free"), "{stdout}");
     }
 }

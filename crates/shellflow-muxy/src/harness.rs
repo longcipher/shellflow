@@ -308,6 +308,7 @@ fn snapshot() -> AttachSnapshot {
         history_cursor: None,
         history_total: 7,
         links: None,
+        history_graphics: None,
     }
 }
 

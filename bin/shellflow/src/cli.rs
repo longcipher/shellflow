@@ -161,7 +161,8 @@ pub(crate) struct RunFlags {
     #[arg(long)]
     pub allow_unfiltered_copy: bool,
 
-    /// Minimum value length to mask for values sourced from `@secrets` files.
+    /// Minimum value length to mask globally for `@secrets` and literal `@env`
+    /// values; shorter values use the narrow/keyed rules.
     ///
     /// Defaults to `$SHELLFLOW_MASK_MIN_LEN`, or 6 when that is unset or
     /// unparsable.
@@ -273,6 +274,12 @@ pub(crate) enum SecretCmd {
     /// values are never printed). Shared values mean shared rotation:
     /// rotating one file without the others silently breaks the rest.
     FindDuplicates(SecretFindDuplicatesArgs),
+    /// Re-encrypt every `*.env.age` in a tree from one identity to new
+    /// recipients, verifying each file before it replaces the original.
+    Reencrypt(SecretReencryptArgs),
+    /// Set one credential without an editor; the value is read from stdin.
+    /// The env file is rewritten from its parsed pairs (comments are not kept).
+    Set(SecretSetArgs),
 }
 
 /// Arguments for `secret keys-check`.
@@ -302,6 +309,10 @@ pub(crate) struct SecretFindDuplicatesArgs {
 /// Arguments for `secret encrypt`.
 #[derive(Debug, Args)]
 pub(crate) struct SecretEncryptArgs {
+    /// Identity used to verify that the operator can still decrypt the result.
+    #[arg(short = 'i', long, value_name = "PATH")]
+    pub identity: Option<PathBuf>,
+
     /// Recipient public key (`age1…`); repeatable.
     #[arg(short = 'r', long = "recipient", value_name = "AGE1...")]
     pub recipients: Vec<String>,
@@ -361,6 +372,65 @@ pub(crate) struct SecretEditArgs {
     /// The encrypted file to edit.
     #[arg(value_name = "FILE")]
     pub file: PathBuf,
+}
+
+/// Arguments for `secret reencrypt`.
+#[derive(Debug, Args)]
+pub(crate) struct SecretReencryptArgs {
+    /// Identity for decrypting files still on the old key.
+    #[arg(short = 'i', long, value_name = "PATH")]
+    pub identity: Option<PathBuf>,
+
+    /// Identity for the new key: files it can already open are skipped and
+    /// every rewritten file is decrypted again with it before being kept.
+    #[arg(long, value_name = "PATH")]
+    pub check_identity: Option<PathBuf>,
+
+    /// New recipient public key (`age1…`); repeatable.
+    #[arg(short = 'r', long = "recipient", value_name = "AGE1...")]
+    pub recipients: Vec<String>,
+
+    /// Directory of `*.pub` files with additional recipients.
+    #[arg(long, value_name = "PATH")]
+    pub recipients_dir: Option<PathBuf>,
+
+    /// List what would change without writing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Directory tree to scan (default: current dir).
+    #[arg(value_name = "DIR", default_value = ".")]
+    pub dir: PathBuf,
+}
+
+/// Arguments for `secret set`.
+#[derive(Debug, Args)]
+pub(crate) struct SecretSetArgs {
+    /// Identity used to decrypt the file.
+    #[arg(short = 'i', long, value_name = "PATH")]
+    pub identity: Option<PathBuf>,
+
+    /// Recipient to re-encrypt to; repeatable. Required unless
+    /// `--recipients-dir` is given.
+    #[arg(
+        short = 'r',
+        long = "recipient",
+        value_name = "AGE1...",
+        required_unless_present = "recipients_dir"
+    )]
+    pub recipients: Vec<String>,
+
+    /// Directory of `*.pub` files with additional recipients.
+    #[arg(long, value_name = "PATH")]
+    pub recipients_dir: Option<PathBuf>,
+
+    /// The encrypted env file to update.
+    #[arg(value_name = "FILE")]
+    pub file: PathBuf,
+
+    /// Variable name to set.
+    #[arg(value_name = "KEY")]
+    pub key: String,
 }
 
 /// Arguments for `secret creds`.
@@ -1509,6 +1579,40 @@ mod tests {
             },
             other => panic!("expected secret subcommand, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn secret_set_accepts_a_recipients_dir_without_r() {
+        let cli = Cli::parse_from([
+            "shellflow",
+            "secret",
+            "set",
+            "--recipients-dir",
+            "keys/recipients",
+            "services/zenoh/env.age",
+            "API_TOKEN",
+        ]);
+        match cli.command {
+            Some(Command::Secret(secret)) => match secret.command {
+                super::SecretCmd::Set(s) => {
+                    assert!(s.recipients.is_empty());
+                    assert_eq!(
+                        s.recipients_dir.map(|p| p.to_string_lossy().into_owned()),
+                        Some("keys/recipients".to_string())
+                    );
+                    assert_eq!(s.key, "API_TOKEN");
+                }
+                other => panic!("expected set subcommand, got {other:?}"),
+            },
+            other => panic!("expected secret subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn secret_set_still_requires_a_recipient_source() {
+        assert!(
+            Cli::try_parse_from(["shellflow", "secret", "set", "env.age", "API_TOKEN"]).is_err()
+        );
     }
 
     #[test]

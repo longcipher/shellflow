@@ -50,10 +50,22 @@ pub fn decrypt_bytes(
     cipher: &[u8],
     identity: &age::x25519::Identity,
 ) -> Result<Zeroizing<Vec<u8>>, SecretsError> {
+    decrypt_bytes_with(cipher, std::slice::from_ref(identity))
+}
+
+/// Decrypt with every identity in an identity file, in order.
+///
+/// age files are anonymous: the header does not say which recipient they were
+/// encrypted to. Trying all identities is the only way to support a file that
+/// holds both the old and new key during a rotation.
+pub fn decrypt_bytes_with(
+    cipher: &[u8],
+    identities: &[age::x25519::Identity],
+) -> Result<Zeroizing<Vec<u8>>, SecretsError> {
     let decryptor =
         age::Decryptor::new(cipher).map_err(|err| SecretsError::Decrypt(err.to_string()))?;
     let mut reader = decryptor
-        .decrypt(std::iter::once(identity as &dyn age::Identity))
+        .decrypt(identities.iter().map(|id| id as &dyn age::Identity))
         .map_err(|err| SecretsError::Decrypt(err.to_string()))?;
 
     let mut plain = Zeroizing::new(Vec::with_capacity(cipher.len()));
@@ -75,7 +87,15 @@ pub fn decrypt_string(
     cipher: &[u8],
     identity: &age::x25519::Identity,
 ) -> Result<Zeroizing<String>, SecretsError> {
-    let mut bytes = decrypt_bytes(cipher, identity)?;
+    decrypt_string_with(cipher, std::slice::from_ref(identity))
+}
+
+/// Text form of [`decrypt_bytes_with`].
+pub fn decrypt_string_with(
+    cipher: &[u8],
+    identities: &[age::x25519::Identity],
+) -> Result<Zeroizing<String>, SecretsError> {
+    let mut bytes = decrypt_bytes_with(cipher, identities)?;
     // Move the buffer out of the `Zeroizing` wrapper (leaving it empty) so
     // the string owns it, then wrap the string instead: the plaintext is
     // still scrubbed exactly once, on drop.
@@ -137,6 +157,16 @@ mod tests {
         let cipher = encrypt_bytes(plain, &[a.to_public(), b.to_public()]).expect("encrypt");
         assert_eq!(&*decrypt_bytes(&cipher, &a).expect("a"), plain);
         assert_eq!(&*decrypt_bytes(&cipher, &b).expect("b"), plain);
+    }
+
+    #[test]
+    fn decrypting_with_every_identity_tries_the_second_key() {
+        let first = make_identity();
+        let second = make_identity();
+        let cipher = encrypt_bytes(b"hello", &[second.to_public()]).expect("encrypt");
+        let plain =
+            decrypt_bytes_with(&cipher, &[first, second]).expect("second identity opens it");
+        assert_eq!(&*plain, b"hello");
     }
 
     #[test]

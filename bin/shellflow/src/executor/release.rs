@@ -23,11 +23,12 @@ pub(super) fn release_command(
     asset: &str,
     to_dir: &str,
     base_url: Option<&str>,
+    sha256: Option<&str>,
 ) -> String {
     let default_base = format!("https://github.com/{repo}/releases/download");
     let base = base_url.unwrap_or(&default_base);
     format!(
-        "SF_REPO={repo} SF_CMD={cmd} SF_ASSET={asset} SF_DIR={dir} SF_BASE={base}; \
+        "SF_REPO={repo} SF_CMD={cmd} SF_ASSET={asset} SF_DIR={dir} SF_BASE={base} SF_SHA={sha}; \
          sfw_latest_tag() {{ \
            loc=$(curl -fsSI --connect-timeout 10 --max-time 30 \
              \"https://github.com/$SF_REPO/releases/latest\" 2>/dev/null \
@@ -66,6 +67,9 @@ pub(super) fn release_command(
            \"$SF_BASE/$TAG/$FILE\" -o \"$TMP/pkg\"; then \
            echo \"download failed\" >&2; rm -rf \"$TMP\"; exit 1; \
          fi; \
+         if [ -n \"$SF_SHA\" ] && ! printf '%s  %s\\n' \"$SF_SHA\" \"$TMP/pkg\" | sha256sum -c -; then \
+           echo 'checksum mismatch' >&2; rm -rf \"$TMP\"; exit 1; \
+         fi; \
          (cd \"$TMP\" && (tar -xzf pkg 2>/dev/null || unzip -o -q pkg 2>/dev/null)) \
            || {{ echo 'extraction failed' >&2; rm -rf \"$TMP\"; exit 1; }}; \
          n=0; \
@@ -82,6 +86,7 @@ pub(super) fn release_command(
         asset = quote(asset),
         dir = quote(to_dir),
         base = quote(base),
+        sha = quote(sha256.unwrap_or("")),
     )
 }
 
@@ -96,6 +101,7 @@ mod tests {
             "/opt/dufs/bin/dufs --version",
             "dufs-{tag}-x86_64-unknown-linux-musl.tar.gz",
             "/opt/dufs/bin",
+            None,
             None,
         );
         assert!(cmd.contains("releases/latest"), "{cmd}");
@@ -118,6 +124,7 @@ mod tests {
             "openobserve-{tag}-linux-amd64.tar.gz",
             "/opt/openobserve/bin",
             Some("https://downloads.openobserve.ai/releases/openobserve"),
+            None,
         );
         assert!(cmd.contains("downloads.openobserve.ai/releases/openobserve"), "{cmd}");
         assert!(!cmd.contains("github.com/openobserve/openobserve/releases/download"), "{cmd}");
@@ -128,7 +135,7 @@ mod tests {
         // `dufs --version` prints `0.47.0` while the tag is `v0.47.0`: the
         // comparison strips the prefix on both sides, or every run would
         // re-download the installed version.
-        let cmd = release_command("o/r", "x", "a-{tag}.tar.gz", "/tmp", None);
+        let cmd = release_command("o/r", "x", "a-{tag}.tar.gz", "/tmp", None, None);
         assert!(cmd.contains("sed 's/^v//'"), "{cmd}");
         assert!(cmd.contains("[ \"$IV\" = \"$LV\" ]"), "{cmd}");
     }
@@ -137,27 +144,37 @@ mod tests {
     fn release_installs_through_the_staging_dir_variable() {
         // The install loop must use `$SF_DIR`, not the quoted literal: a
         // literal `'...'` in the path makes every copy fail.
-        let cmd = release_command("o/r", "x", "a-{tag}.tar.gz", "/opt/x/bin", None);
+        let cmd = release_command("o/r", "x", "a-{tag}.tar.gz", "/opt/x/bin", None, None);
         assert!(cmd.contains("$SF_DIR/.$b.new"), "{cmd}");
         assert!(!cmd.contains("'/opt/x/bin'/."), "{cmd}");
     }
 
     #[test]
     fn release_probes_version_flags_in_order() {
-        let cmd = release_command("o/r", "x", "a-{tag}.tar.gz", "/tmp", None);
+        let cmd = release_command("o/r", "x", "a-{tag}.tar.gz", "/tmp", None, None);
         assert!(cmd.contains("--version -V -v -version version"), "{cmd}");
         assert!(cmd.contains("126"), "{cmd}");
     }
 
     #[test]
     fn release_runs_a_full_command_as_is() {
-        let cmd = release_command("o/r", "x --version", "a-{tag}.tar.gz", "/tmp", None);
+        let cmd = release_command("o/r", "x --version", "a-{tag}.tar.gz", "/tmp", None, None);
         assert!(cmd.contains("sh -c"), "{cmd}");
     }
 
     #[test]
     fn release_values_are_quoted() {
-        let cmd = release_command("o/r", "x; evil", "a.tar.gz", "/tmp", None);
+        let cmd = release_command("o/r", "x; evil", "a.tar.gz", "/tmp", None, None);
         assert!(cmd.contains("'x; evil'"), "{cmd}");
+    }
+
+    #[test]
+    fn a_declared_checksum_is_verified_before_extraction() {
+        let digest = "a".repeat(64);
+        let cmd = release_command("o/r", "x", "a.tar.gz", "/opt/x/bin", None, Some(&digest));
+        assert!(cmd.contains("sha256sum -c"), "{cmd}");
+        assert!(cmd.contains(&digest), "{cmd}");
+        let before_extraction = cmd.find("tar -xzf").unwrap_or(cmd.len());
+        assert!(cmd.find("sha256sum -c").unwrap_or(0) < before_extraction);
     }
 }

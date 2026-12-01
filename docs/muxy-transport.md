@@ -8,8 +8,8 @@
 >
 > Evidence base: muxy `2.2.0` / protocol `2` (upstream `muxy-app/muxy` at
 > `d1bffca5f218526a9f1f6bc94a2583676f3808b5`, 2026-10-23), read from source and
-> measured against `web1` (web1.example.com) and `api` (web2.example.com) on
-> 2026-10-25; shellflow `0.4.11` on `master`.
+> measured against two private hosts on 2026-10-25; shellflow `0.4.11` on
+> `master`. Host addresses are deliberately not recorded in this public repo.
 
 ---
 
@@ -676,8 +676,8 @@ build.
 ```toml
 # Cargo.toml (workspace)
 [workspace.dependencies]
-muxy-client = { git = "https://github.com/muxy-app/muxy", rev = "f522821e…" }
-muxy-protocol = { git = "https://github.com/muxy-app/muxy", rev = "f522821e…" }
+muxy-client = { git = "https://github.com/muxy-app/muxy", rev = "edcdd792…" }
+muxy-protocol = { git = "https://github.com/muxy-app/muxy", rev = "edcdd792…" }
 
 # bin/shellflow/Cargo.toml
 [features]
@@ -915,7 +915,7 @@ $ muxy --host web1 server status --json
 $ time muxy --host web1 session list --json        # existing connection
 real 1.53 / 1.92 s
 
-$ ID=$(muxy --host web1 session create <home> --directory /home/appuser --
+$ ID=$(muxy --host web1 session create <home> --directory /home/<user> --
        'bash .sf-probe2.sh > .sf-probe2.log 2>&1; rc=$?; rm -f .sf-probe2.sh; exit $rc')
 $ muxy --host web1 session wait "$ID" --exit --timeout-ms 120000 --json
 {"id":"16256775813732956103","ended":{"Exited":0}}

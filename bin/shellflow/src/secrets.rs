@@ -20,9 +20,9 @@ use eyre::{Context as _, Result, eyre};
 use shellflow_core::SecretEntry;
 use shellflow_secrets::{
     Identity,
-    crypto::decrypt_string,
+    crypto::decrypt_string_with,
     env::parse_env_file,
-    identity::{effective_identity_path, expand_home, load_x25519_identity},
+    identity::{effective_identity_path, expand_home, load_x25519_identities},
 };
 use zeroize::Zeroize;
 
@@ -172,7 +172,7 @@ pub(crate) fn resolve_secrets(
     identity: Option<&Path>,
     mask_min_len: usize,
 ) -> Result<ResolvedSecrets> {
-    let mut cache: HashMap<PathBuf, Identity> = HashMap::new();
+    let mut cache: HashMap<PathBuf, Vec<Identity>> = HashMap::new();
     let mut shared: Vec<(String, String)> = Vec::new();
     let mut shared_keys: Vec<String> = Vec::new();
     let mut per_host: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -188,7 +188,7 @@ pub(crate) fn resolve_secrets(
             None => effective_identity_path(identity).map_err(|err| eyre!("{err}"))?,
         };
         if !cache.contains_key(&id_path) {
-            let loaded = load_x25519_identity(&id_path)
+            let loaded = load_x25519_identities(&id_path)
                 .map_err(|err| eyre!("{err} (identity: {})", id_path.display()))?;
             cache.insert(id_path.clone(), loaded);
         }
@@ -238,16 +238,19 @@ pub(crate) fn resolve_secrets(
 /// redaction.
 fn decrypt_file(
     path: &str,
-    identity: &Identity,
+    identities: &[Identity],
     masks: &mut Vec<String>,
     shorts: &mut Vec<(String, String)>,
     mask_min_len: usize,
 ) -> Result<Vec<(String, String)>> {
     let cipher =
         fs::read(path).wrap_err_with(|| format!("failed to read secrets file `{path}`"))?;
-    let plain = decrypt_string(&cipher, identity)
+    let plain = decrypt_string_with(&cipher, identities)
         .wrap_err_with(|| format!("failed to decrypt `{path}`"))?;
     let pairs = parse_env_file(&plain).wrap_err_with(|| format!("malformed env file `{path}`"))?;
+    if pairs.is_empty() {
+        return Err(eyre!("malformed env file `{path}`: no credentials"));
+    }
     let mut out = Vec::new();
     for (key, value) in pairs {
         // De-duplicate masks so repeated values are not redundantly replaced;

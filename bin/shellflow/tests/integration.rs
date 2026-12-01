@@ -2628,7 +2628,7 @@ fn target_side_directives_execute_end_to_end() -> TestResult<()> {
         (
             "build",
             "# @server ok1 ok@h1\n\
-             # @build https://example.com/x.git @ok1 --ref main --build 'make' --artifacts x --install-dirs /usr/local/bin\n",
+             # @build https://example.com/x.git @ok1 --ref main --allow-branch --build 'make' --artifacts x --install-dirs /usr/local/bin\n",
             "SF_REF='main'",
         ),
         ("toolchain", "# @server ok1 ok@h1\n# @toolchain rustup,cargo @ok1\n", "step_rustup"),

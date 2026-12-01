@@ -284,18 +284,28 @@ async fn setup_run(
     let flags = &run.flags;
     let log_file = ui.lock().await.log_file();
 
-    let mut secrets: Vec<String> = plan
-        .env()
-        .iter()
-        .filter_map(|entry| match entry {
-            shellflow_core::EnvEntry::Literal { value, .. } => Some(value.clone()),
-            // A passthrough value comes from shellflow's own environment and is
-            // not a `@secrets` mask; an unknown variant (`EnvEntry` is
-            // `#[non_exhaustive]`) cannot be one either, and registering a
-            // non-value would only shred output.
-            _ => None,
-        })
-        .collect();
+    // `@env` literals go through the same length threshold as `@secrets`
+    // values. A `V=1` literal used to replace every "1" in step headers, exit
+    // codes and the audit log with `***`; it is now key-anchored instead, so
+    // `V=1` is still redacted while a bare `1` stays readable.
+    let min_len = run.mask_min_len();
+    let mut secrets: Vec<String> = Vec::new();
+    let mut keyed: Vec<(String, String)> = Vec::new();
+    for entry in plan.env().iter() {
+        // A passthrough value comes from shellflow's own environment and is
+        // not a mask; an unknown variant (`EnvEntry` is `#[non_exhaustive]`)
+        // cannot be one either.
+        if let shellflow_core::EnvEntry::Literal { key, value } = entry {
+            if value.is_empty() {
+                continue;
+            }
+            if value.len() >= min_len {
+                secrets.push(value.clone());
+            } else {
+                keyed.push((key.clone(), value.clone()));
+            }
+        }
+    }
 
     let run_state = Arc::new(Mutex::new(RunState::default()));
     let shell_cache: ShellCache = Arc::new(Mutex::new(HashMap::new()));
@@ -370,7 +380,7 @@ async fn setup_run(
             &log_file,
         );
     }
-    ui.lock().await.set_secret_values(secrets, resolved.shorts().to_vec());
+    ui.lock().await.set_secret_values(secrets, resolved.shorts().to_vec(), keyed);
 
     if flags.local && resolved.has_per_host() && host_aliases.len() > 1 {
         // Hard run-configuration failure, same rationale as above.
@@ -815,6 +825,7 @@ async fn run_single_step(
                 &release.asset,
                 &release.to_dir,
                 release.base_url.as_deref(),
+                release.sha256.as_deref(),
             );
             (
                 None,
@@ -1724,7 +1735,9 @@ async fn run_syntax_check(args: SyntaxCheckArgs<'_>) -> (String, HostOutcome) {
         script: &parts.script,
         guard: None,
         trace: parts.trace,
-        env: parts.env.clone(),
+        // `bash -n` never executes the payload: no env is needed, and sending
+        // even literal `@env` values to the target would be needless exposure.
+        env: Vec::new(),
         timeout: config.timeout,
     })
     .render_ssh()
@@ -2050,8 +2063,11 @@ const GUARD_SKIP_EXIT: i32 = 42;
 /// hidden.
 pub(crate) fn folded_guard(guard: &str) -> String {
     format!(
-        "trap 'rc=$?; if [ \"$rc\" = {GUARD_SKIP_EXIT} ]; then exit 1; fi' EXIT\n\
-         if ! ( set +u; {guard} ) >/dev/null 2>&1; then trap - EXIT; exit {GUARD_SKIP_EXIT}; fi\n"
+        // The explicit `exit "$rc"` preserves the status on shells that reset
+        // it after an EXIT trap. The newline after the guard keeps a trailing
+        // `# comment` from swallowing the closing `)`.
+        "trap 'rc=$?; if [ \"$rc\" = {GUARD_SKIP_EXIT} ]; then rc=1; fi; exit \"$rc\"' EXIT\n\
+         if ! ( set +u; {guard}\n ) >/dev/null 2>&1; then trap - EXIT; exit {GUARD_SKIP_EXIT}; fi\n"
     )
 }
 

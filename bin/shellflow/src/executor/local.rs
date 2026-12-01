@@ -266,7 +266,13 @@ pub(super) async fn run_local_block(args: &LocalBlockArgs<'_>) -> Result<(), Loc
     cmd.arg("-c");
     cmd.envs(resolved);
 
-    let header = if args.config.verbose >= 3 { "set -eux\n" } else { "set -eu\n" };
+    // A block that `@export`s a non-public value derives it at run time: the
+    // masker cannot know it before the block finishes, so `set -x` would print
+    // it in clear to stderr and the audit log. `--public` is the explicit,
+    // reviewable opt-out, and tracing stays on for a block that only exports
+    // public values.
+    let trace_exports = args.config.verbose >= 3 && !args.capture.iter().any(|var| !var.public);
+    let header = if trace_exports { "set -eux\n" } else { "set -eu\n" };
     let body = if args.capture.is_empty() {
         args.script.to_string()
     } else {

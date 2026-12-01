@@ -291,6 +291,9 @@ fn apply_ranges(line: &str, ranges: &[(usize, usize)]) -> String {
 /// 2. **Short values** (below the threshold) are redacted with narrow rules that cannot shred
 ///    unrelated output: the value is replaced where it stands alone as a token, or where it appears
 ///    as `KEY=value`.
+/// 3. **Key-anchored values** (below the threshold, declared as literal `@env` values) are redacted
+///    only as `KEY=value`: a bare token like `1` must not rewrite step numbers, but the value is
+///    still a secret wherever it is rendered under its own key.
 ///
 /// One masker belongs to one output stream. Sharing it between hosts would
 /// let a line from one host consume the pending state of another.
@@ -302,6 +305,8 @@ pub struct SecretMasker {
     boundaries: Arc<Vec<Vec<usize>>>,
     /// Short values as `(key, value)` pairs.
     shorts: Arc<Vec<(String, String)>>,
+    /// Values redacted only in their `KEY=value` form.
+    keyed: Arc<Vec<(String, String)>>,
     /// Values whose prefix was seen at the end of an earlier line, with the
     /// number of bytes of the value already accounted for.
     pending: Vec<(String, usize)>,
@@ -317,6 +322,7 @@ impl std::fmt::Debug for SecretMasker {
             .debug_struct("SecretMasker")
             .field("long_masks", &self.masks.len())
             .field("short_masks", &self.shorts.len())
+            .field("keyed_masks", &self.keyed.len())
             .field("pending", &self.pending.len())
             .finish_non_exhaustive()
     }
@@ -331,7 +337,26 @@ impl SecretMasker {
     #[must_use]
     pub fn new(masks: Arc<Vec<String>>, shorts: Arc<Vec<(String, String)>>) -> Self {
         let boundaries = Arc::new(masks.iter().map(|s| prefix_boundaries(s)).collect());
-        Self { masks, boundaries, shorts, pending: Vec::new() }
+        Self { masks, boundaries, shorts, keyed: Arc::new(Vec::new()), pending: Vec::new() }
+    }
+
+    /// Redact additional short values only in their `KEY=value` form.
+    ///
+    /// `@env` literals below the threshold use this rule: a value like `1`
+    /// must not rewrite step numbers as a bare token, but `V=1` is still a
+    /// secret rendered in the clear.
+    #[must_use]
+    pub fn with_keyed(mut self, keyed: Arc<Vec<(String, String)>>) -> Self {
+        self.keyed = keyed;
+        self
+    }
+
+    /// Apply the key-anchored rule to every registered pair.
+    fn redact_keyed(&self, mut text: String) -> String {
+        for (key, value) in self.keyed.iter() {
+            text = mask_keyed(&text, key, value);
+        }
+        text
     }
 
     /// Redact a standalone fragment of text (a note, a preview, a log header).
@@ -345,7 +370,7 @@ impl SecretMasker {
             out = mask_token(&out, value);
             out = mask_keyed(&out, key, value);
         }
-        out
+        self.redact_keyed(out)
     }
 
     /// Redact one line of program output.
@@ -371,7 +396,7 @@ impl SecretMasker {
                 out = mask_token(&out, value);
                 out = mask_keyed(&out, key, value);
             }
-            return out;
+            return self.redact_keyed(out);
         }
         for (secret, consumed) in std::mem::take(&mut self.pending) {
             let Some(rest) = secret.get(consumed..) else {
@@ -421,7 +446,7 @@ impl SecretMasker {
             out = mask_token(&out, value);
             out = mask_keyed(&out, key, value);
         }
-        out
+        self.redact_keyed(out)
     }
 
     /// The complete occurrences of the long values inside `line`.
@@ -743,6 +768,20 @@ mod tests {
         );
         assert_eq!(masker.redact_line("pin=12345"), "pin=***");
         assert_eq!(masker.redact_line("order=123456"), "order=123456");
+    }
+
+    #[test]
+    fn keyed_only_values_are_masked_under_their_key_not_as_tokens() {
+        // `@env` literals below the threshold take this path: a one-character
+        // value must not rewrite step numbers, but `V=1` is still a secret.
+        let mut masker = SecretMasker::new(Arc::new(Vec::new()), Arc::new(Vec::new()))
+            .with_keyed(Arc::new(vec![("V".to_string(), "1".to_string())]));
+        assert_eq!(masker.redact_line("V=1"), "V=***");
+        assert_eq!(masker.redact_line("export V='1'"), "export V=***");
+        assert_eq!(masker.redact_line("v=1"), "v=***");
+        // A bare token is exactly the shredding the keyed rule avoids.
+        assert_eq!(masker.redact_line("[STEP 1/1]"), "[STEP 1/1]");
+        assert_eq!(masker.redact_text("port 8080, v=1"), "port 8080, v=***");
     }
 
     /// A masker over the given long values.

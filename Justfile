@@ -21,6 +21,7 @@ fix:
 # Run all lints (every tool used here is installed by .github/workflows/ci.yml)
 lint:
   typos
+  just check-public-ips
   rumdl check .
   cargo sort -w -g -c
   cargo +nightly fmt --all -- --check
@@ -211,7 +212,9 @@ publish:
       # index cache before any crate is published, so without this cargo trusts
       # a stale conditional-GET copy and never sees the new version.
       rm -rf "${CARGO_HOME:-$HOME/.cargo}/registry/index"
-      if out=$(cargo publish -p "$pkg" 2>&1); then
+      # CI already built and tested this tree; skip the verification build so
+      # dependency build scripts cannot inherit CARGO_REGISTRY_TOKEN.
+      if out=$(cargo publish -p "$pkg" --no-verify 2>&1); then
         echo "published $pkg (attempt $attempt)"; published=1; break
       elif echo "$out" | grep -qiE "already (uploaded|published)|already exists|is already"; then
         echo "skip $pkg (already on crates.io)"; published=1; break
@@ -224,6 +227,45 @@ publish:
     if ((published == 0)); then echo "gave up on $pkg after 30 attempts"; exit 1; fi
     if ((i < n - 1)); then sleep 60; fi
   done
+
+# Public IPs in a tracked file are a target disclosure: host aliases in the
+# README and the SSH config must stay on the operator's machine instead.
+check-public-ips:
+    #!/usr/bin/env python3
+    import ipaddress
+    import re
+    import subprocess
+    import sys
+
+    files = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True).stdout
+    pattern = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+    fixtures = {"doc.example.com"}  # documentation-range test fixture
+    leaks = []
+    for raw in files.split(b"\0"):
+        if not raw:
+            continue
+        name = raw.decode("utf-8", "replace")
+        try:
+            with open(name, encoding="utf-8") as handle:
+                text = handle.read()
+        except (UnicodeDecodeError, OSError):
+            continue
+        for match in pattern.finditer(text):
+            value = match.group()
+            if value in fixtures:
+                continue
+            try:
+                address = ipaddress.ip_address(value)
+            except ValueError:
+                continue
+            if address.is_global:
+                leaks.append((name, value))
+    if leaks:
+        print("error: public IP addresses in tracked files:", file=sys.stderr)
+        for name, value in sorted(set(leaks)):
+            print(f"  {name}: {value}", file=sys.stderr)
+        raise SystemExit(1)
+    print("ok: no public IP addresses in tracked files")
 
 # Fail if Chinese characters are present in tracked files
 check-cn:

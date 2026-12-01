@@ -38,7 +38,7 @@ pub(super) fn toolchain_command(tools: &[String]) -> String {
            else echo '(no AUR helper, skip)'; return 0; fi; }}; \
          step_rustup() {{ \
            if ! sfw_have rustup; then echo '(rustup not installed, skip)'; return 0; fi; \
-           rustup update && rustup component add clippy rustfmt 2>/dev/null || true; }}; \
+           rustup update && {{ rustup component add clippy rustfmt 2>/dev/null || true; }}; }}; \
          step_cargo() {{ \
            if ! sfw_have cargo; then echo '(cargo not installed, skip)'; return 0; fi; \
            cargo install --list 2>/dev/null || true; \
@@ -51,10 +51,10 @@ pub(super) fn toolchain_command(tools: &[String]) -> String {
            npm update -g; }}; \
          step_pipx() {{ \
            if ! sfw_have pipx; then echo '(pipx not installed, skip)'; return 0; fi; \
-           pipx upgrade-all || true; }}; \
+           pipx upgrade-all; }}; \
          step_uv() {{ \
            if ! sfw_have uv; then echo '(uv not installed, skip)'; return 0; fi; \
-           uv tool upgrade --all || true; }}; \
+           uv tool upgrade --all; }}; \
          step_foundry() {{ \
            if ! sfw_have foundryup; then echo '(foundryup not installed, skip)'; return 0; fi; \
            foundryup --update 2>/dev/null || true; \
@@ -67,7 +67,7 @@ pub(super) fn toolchain_command(tools: &[String]) -> String {
            proto install --config-mode global; }}; \
          step_gh() {{ \
            if ! sfw_have gh; then echo '(gh not installed, skip)'; return 0; fi; \
-           gh extension upgrade --all || true; }}; \
+           gh extension upgrade --all; }}; \
          for t in {tools}; do sfw_run \"$t\" \"step_$t\"; done; \
          while IFS= read -r line || [ -n \"$line\" ]; do \
            [ -n \"$line\" ] || continue; \
@@ -114,5 +114,45 @@ mod tests {
     fn toolchain_tool_names_are_quoted() {
         let cmd = toolchain_command(&["go; evil".to_string()]);
         assert!(cmd.contains("'go; evil'"), "{cmd}");
+    }
+
+    #[cfg(unix)]
+    fn write_failing_stub(dir: &std::path::Path, name: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\nexit 1\n").expect("write stub");
+        let mut perms = std::fs::metadata(&path).expect("stub metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod stub");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_update_is_reported_as_fail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["rustup", "pipx", "uv", "gh"] {
+            write_failing_stub(dir.path(), name);
+        }
+        let cmd = toolchain_command(&[
+            "rustup".to_string(),
+            "pipx".to_string(),
+            "uv".to_string(),
+            "gh".to_string(),
+        ]);
+        let path =
+            format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("set -eu; {cmd}"))
+            .env("PATH", path)
+            .output()
+            .expect("run generated toolchain step");
+        assert!(!output.status.success(), "failed updates must fail the step: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            stdout.matches("FAIL").count(),
+            4,
+            "all four failed updates must be reported: {stdout}"
+        );
     }
 }

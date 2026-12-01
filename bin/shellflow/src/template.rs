@@ -11,9 +11,9 @@ use std::{collections::HashMap, fs};
 use eyre::{Result, WrapErr, eyre};
 use shellflow_core::{render_template, template_keys};
 use shellflow_secrets::{
-    crypto::decrypt_string,
+    crypto::decrypt_string_with,
     env::parse_env_file,
-    identity::{effective_identity_path, load_x25519_identity},
+    identity::{effective_identity_path, load_x25519_identities},
 };
 use zeroize::Zeroizing;
 
@@ -36,6 +36,10 @@ pub(crate) fn run(cmd: &TemplateCmd, ui: &Ui) -> Result<()> {
 }
 
 /// Decrypt an env file into an ordered key/value map.
+///
+/// Every identity in the file is tried, like every other decrypt path: a
+/// rotation identity file lists the new key first and the old one second, and
+/// a file not yet re-encrypted must still open with the old key.
 fn decrypt_env(
     file: &std::path::Path,
     identity: Option<&std::path::Path>,
@@ -43,9 +47,9 @@ fn decrypt_env(
     let cipher = fs::read(file)
         .wrap_err_with(|| format!("failed to read secrets file `{}`", file.display()))?;
     let id_path = effective_identity_path(identity).map_err(|err| eyre!("{err}"))?;
-    let id = load_x25519_identity(&id_path)
+    let identities = load_x25519_identities(&id_path)
         .map_err(|err| eyre!("{err} (identity: {})", id_path.display()))?;
-    let plain = decrypt_string(&cipher, &id)
+    let plain = decrypt_string_with(&cipher, &identities)
         .wrap_err_with(|| format!("failed to decrypt `{}`", file.display()))?;
     parse_env_file(&plain).wrap_err("malformed env file")
 }

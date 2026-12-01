@@ -26,8 +26,28 @@ async fn forward_stream<R>(reader: R, tx: mpsc::Sender<(Stream, String)>, stream
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let mut lines = BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    // Read raw bytes and decode lossily per line. `Lines::next_line` returns
+    // InvalidData on one bad byte and ends the loop, silently dropping the
+    // rest of a step's output (and its audit log) — or killing the writer
+    // with SIGPIPE once the unread pipe fills.
+    let mut reader = BufReader::new(reader);
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        let read = match reader.read_until(b'\n', &mut bytes).await {
+            Ok(read) => read,
+            Err(_) => break,
+        };
+        if read == 0 {
+            break;
+        }
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+        }
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+        let line = String::from_utf8_lossy(&bytes).into_owned();
         if tx.send((stream, line)).await.is_err() {
             break;
         }

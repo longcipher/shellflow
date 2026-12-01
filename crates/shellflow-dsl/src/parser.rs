@@ -208,6 +208,16 @@ impl State {
                         reason: "must be greater than zero".to_string(),
                     });
                 }
+                // `Instant + Duration` panics on overflow; a typo must be a
+                // parse error, never a panic in a runtime worker.
+                const MAX_TIMEOUT_SECONDS: u64 = 30 * 24 * 60 * 60;
+                if seconds > MAX_TIMEOUT_SECONDS {
+                    return Err(ParseError::InvalidDirective {
+                        line,
+                        directive: "timeout".to_string(),
+                        reason: format!("timeout must not exceed {MAX_TIMEOUT_SECONDS} seconds"),
+                    });
+                }
                 self.pending_timeout = Some(seconds);
                 Ok(())
             }
@@ -536,12 +546,15 @@ impl State {
             directive: "copy".to_string(),
             reason: "expected `src -> dst @target [--delete] [--exclude <glob>]`".to_string(),
         })?;
-        let src = src.trim();
+        // The source goes through the same word split as the destination
+        // below: a quoted path with spaces loses its quotes, and an unquoted
+        // one keeps working because the words join back into the same path.
+        let src = split_words(src).join(" ");
         if src.is_empty() {
             return Err(ParseError::InvalidDirective {
                 line,
                 directive: "copy".to_string(),
-                reason: "missing source path".to_string(),
+                reason: "missing source path before `->`".to_string(),
             });
         }
 
@@ -595,7 +608,7 @@ impl State {
         }
 
         self.last_target = Some(target.clone());
-        let entry = CopyEntry { src: src.to_string(), dst };
+        let entry = CopyEntry { src, dst };
         // Consecutive copies that share a target *and* their options travel
         // in one transfer: a playbook that ships five templates to the same
         // directory costs one round trip instead of five. The env snapshot is
@@ -1252,12 +1265,14 @@ impl State {
             directive: "install".to_string(),
             reason: "expected `src -> dst @target [--mode M] [--owner U:G]`".to_string(),
         })?;
-        let src = src.trim();
+        // Same word split as `@copy`: quotes are stripped, and a path with
+        // unquoted spaces joins back into one value.
+        let src = split_words(src).join(" ");
         if src.is_empty() {
             return Err(ParseError::InvalidDirective {
                 line,
                 directive: "install".to_string(),
-                reason: "missing source path".to_string(),
+                reason: "missing source path before `->`".to_string(),
             });
         }
 
@@ -1306,7 +1321,7 @@ impl State {
         self.plan.steps.push(Step::Install(InstallStep {
             name,
             target: Target::at(target, line),
-            src: src.to_string(),
+            src,
             dst: dst.to_string(),
             mode,
             owner,
@@ -1712,8 +1727,22 @@ impl State {
         let mut asset: Option<String> = None;
         let mut to_dir: Option<String> = None;
         let mut base_url: Option<String> = None;
+        let mut sha256: Option<String> = None;
         for (flag, value) in &flags {
             match flag.as_str() {
+                "--sha256" => {
+                    let digest = flag_value(value, flag, "release", line)?.to_string();
+                    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(ParseError::InvalidDirective {
+                            line,
+                            directive: "release".to_string(),
+                            reason: format!(
+                                "`--sha256` must be 64 hex characters (got `{digest}`)"
+                            ),
+                        });
+                    }
+                    sha256 = Some(digest.to_ascii_lowercase());
+                }
                 "--installed-cmd" => {
                     installed_cmd = Some(flag_value(value, flag, "release", line)?.to_string());
                 }
@@ -1789,13 +1818,12 @@ impl State {
             });
         }
         if let Some(base) = &base_url &&
-            !base.starts_with("https://") &&
-            !base.starts_with("http://")
+            !base.starts_with("https://")
         {
             return Err(ParseError::InvalidDirective {
                 line,
                 directive: "release".to_string(),
-                reason: format!("the base URL must be http(s) (got `{base}`)"),
+                reason: format!("the base URL must use https (got `{base}`)"),
             });
         }
         self.last_target = Some(target.clone());
@@ -1807,6 +1835,7 @@ impl State {
             asset,
             to_dir,
             base_url,
+            sha256,
             timeout,
         }));
         Ok(())
@@ -1814,9 +1843,10 @@ impl State {
 
     /// Parse `# @build <repo-url> @<target> --ref REF --build CMD
     /// --artifacts A… --install-dirs D… [--prep CMD] [--units U…] [--version-flag F]
-    /// [--min-free-gb N] [--workdir DIR]`.
+    /// [--min-free-gb N] [--workdir DIR] [--allow-branch]`.
     ///
-    /// Builds the pinned ref from source on the target: fetch, build
+    /// `REF` must be a commit id unless `--allow-branch` explicitly accepts a
+    /// moving branch/tag. Builds the ref from source on the target: fetch, build
     /// natively, probe the fresh binary, back up the running one, install
     /// atomically. One declarative block replaces the per-service build
     /// script.
@@ -1831,6 +1861,7 @@ impl State {
 
         let (positional, flags) = split_flags(payload, &[], "build", line)?;
         let mut git_ref: Option<String> = None;
+        let mut allow_branch = false;
         let mut build_cmd: Option<String> = None;
         let mut prep_cmd: Option<String> = None;
         let mut workdir: Option<String> = None;
@@ -1843,6 +1874,9 @@ impl State {
             match flag.as_str() {
                 "--ref" => {
                     git_ref = Some(flag_value(value, flag, "build", line)?.to_string());
+                }
+                "--allow-branch" => {
+                    allow_branch = true;
                 }
                 "--build" => {
                     build_cmd = Some(flag_value(value, flag, "build", line)?.to_string());
@@ -1915,6 +1949,21 @@ impl State {
                 reason: "missing `--ref`".to_string(),
             });
         };
+        // A branch or tag can move between resolve and checkout; only a
+        // commit id is pinned unless the playbook opts in explicitly. Checked
+        // after all flags are parsed so their order does not matter.
+        let is_commit_id =
+            (4..=40).contains(&git_ref.len()) && git_ref.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_commit_id && !allow_branch {
+            return Err(ParseError::InvalidDirective {
+                line,
+                directive: "build".to_string(),
+                reason: format!(
+                    "`--ref` must be a commit id (4-40 hex chars, got `{git_ref}`); \
+                     pass --allow-branch to accept a moving ref"
+                ),
+            });
+        }
         let Some(build_cmd) = build_cmd else {
             return Err(ParseError::InvalidDirective {
                 line,
@@ -1971,6 +2020,7 @@ impl State {
             repo,
             workdir,
             git_ref,
+            allow_branch,
             build_cmd,
             prep_cmd,
             artifacts,
@@ -3165,6 +3215,21 @@ mod tests {
     }
 
     #[test]
+    fn copy_source_strips_quotes_and_keeps_unquoted_spaces() -> Result<(), String> {
+        let plan = parse("# @copy 'my file.txt' -> /srv/my file.txt @web\n")?;
+        let copy = as_copy(&plan.steps[0])?;
+        assert_eq!(copy.entries[0].src, "my file.txt");
+        assert_eq!(copy.entries[0].dst, "/srv/my file.txt");
+
+        // An unquoted source was accepted before the quote handling was
+        // added; the words join back so it keeps parsing.
+        let plan = parse("# @copy my file.txt -> /srv/dest @web\n")?;
+        let copy = as_copy(&plan.steps[0])?;
+        assert_eq!(copy.entries[0].src, "my file.txt");
+        Ok(())
+    }
+
+    #[test]
     fn copy_exclude_without_value_is_error() {
         assert!(matches!(
             parse_script("# @copy a -> b @web --exclude\n"),
@@ -3963,6 +4028,19 @@ mod tests {
     }
 
     #[test]
+    fn install_source_strips_quotes_and_keeps_unquoted_spaces() -> Result<(), String> {
+        let plan = parse("# @server api api\n# @install '/tmp/my file' -> '/srv/my file' @api\n")?;
+        let step = as_install(&plan.steps[0])?;
+        assert_eq!(step.src, "/tmp/my file");
+        assert_eq!(step.dst, "/srv/my file");
+
+        let plan = parse("# @server api api\n# @install /tmp/my file -> /srv/dest @api\n")?;
+        let step = as_install(&plan.steps[0])?;
+        assert_eq!(step.src, "/tmp/my file");
+        Ok(())
+    }
+
+    #[test]
     fn install_requires_the_arrow() {
         let err = parse("# @server api api\n# @install /a /b @api\n").unwrap_err();
         assert!(err.contains("expected `src -> dst @target"), "{err}");
@@ -4546,6 +4624,16 @@ mod tests {
     }
 
     #[test]
+    fn build_rejects_a_branch_instead_of_a_commit_id() {
+        let err = parse(
+            "# @server api api\n\
+             # @build https://github.com/x/y.git @api --ref main --build cargo --artifacts a --install-dirs /opt/x\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("commit id"), "{err}");
+    }
+
+    #[test]
     fn build_parses_manifest_fields() -> Result<(), String> {
         let plan = parse(
             "# @server api api\n\
@@ -4568,7 +4656,7 @@ mod tests {
     fn build_accepts_an_absolute_workdir() -> Result<(), String> {
         let plan = parse(
             "# @server api api\n\
-             # @build https://github.com/x/y.git @api --ref r --build b --artifacts a --install-dirs /opt/a --workdir /home/u/src/x\n",
+             # @build https://github.com/x/y.git @api --ref r --allow-branch --build b --artifacts a --install-dirs /opt/a --workdir /home/u/src/x\n",
         )?;
         let step = as_build(&plan.steps[0])?;
         assert_eq!(step.workdir.as_deref(), Some("/home/u/src/x"));
@@ -4578,7 +4666,7 @@ mod tests {
     #[test]
     fn build_rejects_a_relative_workdir() {
         let err = parse(
-            "# @server api api\n# @build https://github.com/x/y.git @api --ref r --build b --artifacts a --install-dirs /opt/a --workdir rel/path\n",
+            "# @server api api\n# @build https://github.com/x/y.git @api --ref r --allow-branch --build b --artifacts a --install-dirs /opt/a --workdir rel/path\n",
         )
         .unwrap_err();
         assert!(err.contains("absolute"), "{err}");
@@ -4588,7 +4676,7 @@ mod tests {
     fn build_rejects_a_relative_install_dir() {
         let err = parse(
             "# @server api api\n\
-             # @build https://github.com/x/y.git @api --ref r --build b --artifacts a --install-dirs rel/path\n",
+             # @build https://github.com/x/y.git @api --ref r --allow-branch --build b --artifacts a --install-dirs rel/path\n",
         )
         .unwrap_err();
         assert!(err.contains("absolute"), "{err}");
@@ -4598,7 +4686,7 @@ mod tests {
     fn build_parses_an_optional_prep_command() -> Result<(), String> {
         let plan = parse(
             "# @server api api\n\
-             # @build https://github.com/x/y.git @api --ref r --build b --artifacts a --install-dirs /opt/a --prep 'git submodule update --init'\n",
+             # @build https://github.com/x/y.git @api --ref r --allow-branch --build b --artifacts a --install-dirs /opt/a --prep 'git submodule update --init'\n",
         )?;
         let step = as_build(&plan.steps[0])?;
         assert_eq!(step.prep_cmd.as_deref(), Some("git submodule update --init"));
@@ -4685,7 +4773,7 @@ mod tests {
              # @name rel\n\
              # @release o/r @api --installed-cmd x --asset y --to /tmp\n\
              # @name b\n\
-             # @build https://github.com/x/y.git @api --ref r --build b --artifacts a --install-dirs /opt/a\n",
+             # @build https://github.com/x/y.git @api --ref r --allow-branch --build b --artifacts a --install-dirs /opt/a\n",
         )?;
         assert_eq!(plan.steps[0].name(), Some("rel"));
         assert_eq!(plan.steps[0].kind(), "release");

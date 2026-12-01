@@ -93,6 +93,10 @@ repos:
         pass_filenames: false
         priority: 21
 
-      # `cargo clippy` is not hooked here yet: the gate has not been verified green
-      # in this workspace. Run `prek run cargo-clippy --all-files` once, fix what it
-      # reports, then enable this hook. Enabling it now could block every commit.
+      - id: cargo-clippy
+        name: cargo clippy
+        language: system
+        entry: env RUSTC_WRAPPER= rustup run nightly cargo clippy --workspace --all-targets --all-features -- -D warnings
+        types: [rust]
+        pass_filenames: false
+        priority: lint

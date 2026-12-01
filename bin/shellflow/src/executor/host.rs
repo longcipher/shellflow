@@ -614,13 +614,41 @@ pub(crate) fn cached_helper(source: &Path, triple: &str) -> eyre::Result<(PathBu
     let revision = source_revision(source)?;
     let dir = cache_dir().join(format!("helper-{revision}-{triple}"));
     let binary = dir.join("shellflow");
+    let digest_path = dir.join("shellflow.sha256");
     if binary.exists() {
-        return Ok((binary, revision));
+        if let Ok(expected) = std::fs::read_to_string(&digest_path) &&
+            helper_digest(&binary)? == expected.trim()
+        {
+            return Ok((binary, revision));
+        }
+        // A truncated copy from an interrupted build is never shipped.
+        let _ = std::fs::remove_file(&binary);
     }
     std::fs::create_dir_all(&dir)
         .map_err(|err| eyre::eyre!("cannot create `{}`: {err}", dir.display()))?;
-    build_helper(source, triple, &binary)?;
+    let staged = binary.with_extension("new");
+    build_helper(source, triple, &staged)?;
+    let digest = helper_digest(&staged)?;
+    std::fs::rename(&staged, &binary).map_err(|err| {
+        eyre::eyre!("cannot publish the cached helper `{}`: {err}", binary.display())
+    })?;
+    crate::fsx::write_public_file(&digest_path, digest.as_bytes())
+        .map_err(|err| eyre::eyre!("cannot record the helper digest: {err}"))?;
     Ok((binary, revision))
+}
+
+/// SHA-256 of a helper binary, as a lower-case hex string.
+fn helper_digest(path: &Path) -> eyre::Result<String> {
+    let bytes = std::fs::read(path)
+        .map_err(|err| eyre::eyre!("cannot read `{}`: {err}", path.display()))?;
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(&bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        // Writing to a String cannot fail.
+        let _ = write!(out, "{byte:02x}");
+    }
+    Ok(out)
 }
 
 /// Build the target-side helper.
@@ -646,7 +674,7 @@ fn build_helper(source: &Path, triple: &str, out: &Path) -> eyre::Result<()> {
     } else {
         cmd.arg("build");
     }
-    cmd.arg("--release").arg("-p").arg("shellflow").arg("--target").arg(triple);
+    cmd.arg("--release").arg("--locked").arg("-p").arg("shellflow").arg("--target").arg(triple);
     cmd.current_dir(source);
     cmd.stdin(Stdio::null());
     let status = cmd.status().map_err(|err| eyre::eyre!("cannot run `cargo`: {err}"))?;
@@ -661,22 +689,30 @@ fn build_helper(source: &Path, triple: &str, out: &Path) -> eyre::Result<()> {
 }
 
 /// The remote command that installs the helper atomically.
-pub(crate) fn helper_install_command(staged: &str, install_path: &str) -> String {
+pub(crate) fn helper_install_command(staged: &str, install_path: &str, digest: &str) -> String {
     // The helper lands in a root-owned directory, so every step is
-    // elevated. The write goes to a temporary name beside the destination
-    // and is renamed into place: a reader of the destination sees either the
-    // old helper or the new one, never a half-written file.
+    // elevated. Verify the transferred bytes before sudo copies them, then
+    // write to a temporary name beside the destination and rename: a reader
+    // sees either the old helper or the new one, never a half-written file.
     format!(
-        "d=$(dirname {install}); t=\"$d/.$(basename {install}).shellflow-new\"; \
-         sudo cp {staged} \"$t\" && sudo chmod 0755 \"$t\" && sudo mv -f \"$t\" {install}",
+        "printf '%s  %s\\n' {digest} {staged} | sha256sum -c - || {{ rm -f {staged}; exit 1; }}; \
+         d=$(dirname {install}); t=\"$d/.$(basename {install}).shellflow-new\"; \
+         sudo cp {staged} \"$t\" && sudo chmod 0755 \"$t\" && sudo mv -f \"$t\" {install}; \
+         rc=$?; rm -f {staged}; exit $rc",
         install = quote(install_path),
         staged = quote(staged),
+        digest = quote(digest),
     )
 }
 
 /// The remote staging path of the helper.
 pub(crate) fn helper_staging_path(revision: &str) -> String {
-    format!("/tmp/.shellflow-helper-{revision}")
+    // Unpredictable suffix: a fixed path in a world-writable /tmp is a
+    // squatting/DoS target between the transfer and the privileged install.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("/tmp/.shellflow-helper-{revision}-{nonce}")
 }
 
 /// Build the helper and install it on every target.
@@ -873,7 +909,8 @@ async fn ship_helper(request: HelperShip<'_>) -> eyre::Result<()> {
         super::transport::SshPolicy::step(config.ssh_reuse, config.verbose >= 3),
         &host.spec,
     ));
-    cmd.arg(helper_install_command(staged, install_path));
+    let digest = helper_digest(built)?;
+    cmd.arg(helper_install_command(staged, install_path, &digest));
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.stdin(Stdio::null());
     let output = supervised_output(cmd, timeout, cancel)
@@ -1085,10 +1122,32 @@ mod tests {
     }
 
     #[test]
+    fn the_helper_digest_tracks_the_binary_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binary = dir.path().join("shellflow");
+        std::fs::write(&binary, b"first").expect("write");
+        let first = super::helper_digest(&binary).expect("digest");
+        assert_eq!(first.len(), 64);
+        assert_eq!(first, super::helper_digest(&binary).expect("same bytes"));
+        std::fs::write(&binary, b"second").expect("rewrite");
+        assert_ne!(first, super::helper_digest(&binary).expect("new digest"));
+    }
+
+    #[test]
     fn the_helper_install_is_atomic() {
-        let cmd = helper_install_command("/tmp/.shellflow-helper-abc", "/usr/local/bin/shellflow");
+        let cmd = helper_install_command(
+            "/tmp/.shellflow-helper-abc",
+            "/usr/local/bin/shellflow",
+            "0123456789abcdef",
+        );
+        assert!(cmd.contains("sha256sum -c"), "{cmd}");
+        assert!(cmd.contains("0123456789abcdef"), "{cmd}");
         assert!(cmd.contains(".shellflow-new"), "{cmd}");
         assert!(cmd.contains("mv -f"), "{cmd}");
+        // The staging copy is removed on every path: a fresh nonce per run
+        // would otherwise accumulate one helper binary per deploy in /tmp.
+        assert!(cmd.contains("rm -f '/tmp/.shellflow-helper-abc'"), "{cmd}");
+        assert!(cmd.contains("exit $rc"), "{cmd}");
         // the helper lands in a root-owned directory: every step is elevated
         assert!(cmd.contains("sudo cp"), "{cmd}");
         assert!(cmd.contains("sudo mv -f"), "{cmd}");

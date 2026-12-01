@@ -37,6 +37,16 @@ pub(super) fn verify_credstore(service: &str, require: &[String]) -> Result<(), 
         )));
     }
     let held = store_keys(&store)?;
+    // A store whose ciphertexts cannot be decrypted (host key changed, backup
+    // restored from another machine) must fail the deploy, not report agreement.
+    for key in &held {
+        decrypt_credential(&store.join(key)).map_err(|err| {
+            HostError::failed(format!(
+                "credential `{key}` in {} is undecryptable: {err}",
+                store.display()
+            ))
+        })?;
+    }
     let declared = declared_credential_keys(service);
     let Some(disagreement) = store_disagreement(require, &declared, &held) else {
         crate::ui::report!(
@@ -185,9 +195,11 @@ pub(super) fn assert_no_leak(args: &HostAssertNoLeakArgs) -> Result<(), HostErro
 
     let mut values: Vec<String> = Vec::new();
     for key in store_keys(&store)? {
-        let Ok(value) = decrypt_credential(&store.join(&key)) else {
-            continue;
-        };
+        // Fail closed: if the store cannot be read, the assertion cannot
+        // claim there is nothing to leak.
+        let value = decrypt_credential(&store.join(&key)).map_err(|err| {
+            HostError::internal(format!("cannot check credential `{key}` for leaks: {err}"))
+        })?;
         if is_leakable(&value) {
             values.push(value);
         }

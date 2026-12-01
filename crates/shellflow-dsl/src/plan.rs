@@ -581,6 +581,8 @@ pub struct ReleaseStep {
     /// A vendor CDN (e.g. `https://downloads.openobserve.ai/releases/openobserve`)
     /// goes here; `{tag}`/`{version}` are **not** expanded in it.
     pub base_url: Option<String>,
+    /// Expected SHA-256 of the downloaded asset; verified before extraction.
+    pub sha256: Option<String>,
     /// Optional per-step timeout in seconds from `@timeout`.
     pub timeout: Option<u64>,
 }
@@ -608,8 +610,10 @@ pub struct BuildStep {
     /// ref there but never touches uncommitted files (a dirty tree fails
     /// the checkout instead of being reset).
     pub workdir: Option<String>,
-    /// The pinned ref: tag, branch, or commit sha.
+    /// The pinned ref: a commit id, or a branch/tag when `allow_branch` is set.
     pub git_ref: String,
+    /// Whether a moving ref (branch or tag) was explicitly accepted.
+    pub allow_branch: bool,
     /// The build command, run at the repository root
     /// (e.g. `cargo build --release -p myapp`).
     pub build_cmd: String,

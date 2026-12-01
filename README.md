@@ -37,7 +37,9 @@ This repository ships a [prek](https://github.com/j178/prek) configuration in
 `.pre-commit-config.yaml` for fast, commit-sized checks. It runs:
 
 - file hygiene: trailing whitespace, final newline, merge conflicts, large
-  files, YAML/TOML/JSON syntax, broken symlinks, and private keys
+  files, YAML/TOML/JSON syntax, and broken symlinks. Private-key detection is
+  intentionally not a hook: this repository tracks PEM marker constants in
+  tests; Kingfisher and gitleaks scan for real keys instead.
 - [Kingfisher](https://github.com/mongodb/kingfisher) secret scanning on the
   staged files, with `--no-validate --redact` so the hook stays offline and
   never prints a detected secret
@@ -126,10 +128,12 @@ run with prek rather than upstream pre-commit.
   lingering as an orphan holding the log pipes open.
 - **Output modes** — `--output grouped` prints each host's logs as one block;
   `--log-file PATH` appends every streamed line (tagged host+stream) for audit.
-- **Secrets** — literal `@env KEY=VALUE` values are masked (`***`) in previews,
-  trace output, and log files, and never appear in any argv. The `@env KEY`
-  passthrough form inherits from shellflow's own environment and is not
-  redacted.
+- **Secrets** — literal `@env KEY=VALUE` values never appear in any argv.
+  Values at or above the masking threshold are masked (`***`) in previews,
+  trace output, and log files; shorter values are redacted where they appear
+  as `KEY=value`, so a one-character value does not rewrite step numbers. The
+  `@env KEY` passthrough form inherits from shellflow's own environment and is
+  not redacted.
 - **Encrypted config (`@secrets`)** — `# @secrets file.env.age` decrypts an
   `age`-encrypted env file on the controller, injects every key into the
   block environment, exports the space-separated key list as
@@ -176,7 +180,7 @@ lines belong to the current block.
 |---|---|---|
 | `@server` | `# @server <name> <ssh-spec>` | Alias a host. `<ssh-spec>` = `[user@]host[:port]`, or a `~/.ssh/config` host alias |
 | `@group` | `# @group <name> <member>[,<member>…]` | Alias a group of servers |
-| `@env` | `# @env <KEY>` / `# @env <KEY>=<value>` | Inject an env var into later blocks; no `=value` copies from shellflow's environment. Literal values are masked in output |
+| `@env` | `# @env <KEY>` / `# @env <KEY>=<value>` | Inject an env var into later blocks; no `=value` copies from shellflow's environment. Literal values are masked in output; below the masking threshold they are redacted only in the `KEY=value` form |
 | `@secrets` | `# @secrets <file.env.age> [--identity <PATH>]` | Decrypt an age-encrypted env file at run time; inject keys into later blocks, export the key list as `LT_SECRET_KEYS`, and mask all values. Identity precedence is most-specific-wins: the directive's `--identity`, then the run-wide `-i`, then `$SHELLFLOW_AGE_IDENTITY`, then `~/.config/age/keys.txt`. Resolution is a hard error without a usable identity |
 | `@local` | `# @local` | Following lines run locally (default) |
 | `@remote` | `# @remote <target>` | Following lines stream to the target (alias, group, or raw spec) |
@@ -274,7 +278,9 @@ OPTIONS:
   -l, --log-file <PATH>       Append streamed lines (run path only)
       --no-color              Disable ANSI colors
   -i, --identity <PATH>       Age identity for @secrets decryption
-      --mask-min-len <N>      Minimum value length to mask for @secrets
+      --mask-min-len <N>      Minimum value length to mask globally for @secrets
+                              and literal @env values; shorter values use the
+                              narrow/keyed rules
       --allow-unfiltered-copy Accept the scp fallback dropping --delete/--exclude
       --local                 Run remote blocks/copies locally (debugging)
       --no-ssh-reuse          Do not reuse SSH connections within a run
@@ -295,6 +301,12 @@ shellflow keys public [-i PATH]           print the age1... public key
 shellflow secret encrypt -r age1... [-o OUT] [FILE]
 shellflow secret decrypt [-i PATH] [-o OUT] [FILE]
 shellflow secret edit [-i PATH] -r age1... FILE    decrypt -> $EDITOR -> re-encrypt
+shellflow secret reencrypt [-i OLD] [--check-identity NEW] -r age1... [DIR]
+                                          re-encrypt a whole tree safely; skips
+                                          files the new key already opens and,
+                                          with --check-identity, verifies each
+                                          rewrite before replacing the original
+shellflow secret set [-i PATH] -r age1... FILE KEY  set one value read from stdin
 shellflow secret creds [-i PATH] [--store-dir PATH] FILE   print ImportCredential=KEY lines
                                              (--store-dir prints per-service
                                               LoadCredentialEncrypted=KEY:PATH lines)

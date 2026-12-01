@@ -5,13 +5,14 @@
 > in `docs/design.md` and the issue tracker. The one exception is called out
 > inline (§11, explicit non-goals).
 > Date: 2026-10-22.
-> Scope: how the `infra` repository (a private multi-host deployment repo) actually
-> uses ShellFlow today, what that usage exposes in the tool, and which changes to
-> ShellFlow would let the playbooks shrink, the deploys get faster, and the
-> services stay up.
+> Scope: how a private multi-host deployment repo uses ShellFlow, what that
+> usage exposes in the tool, and which changes let the playbooks shrink, the
+> deploys get faster, and the services stay up.
 >
-> Evidence base: `infra` at commit `c54cd94` (62 playbooks, 10,720 lines; 86
-> systemd unit files) and this repository at `32cdbd4` (v0.3.1).
+> Operational details (host names, addresses, exact repository state and
+> service inventory) are deliberately omitted from this public copy. The
+> engineering conclusions below are independent of them. Evidence base:
+> an early ShellFlow version and its `infra` consumer.
 
 ---
 
@@ -34,7 +35,7 @@ missed).
 | **Unit generator** | done | `shellflow unit render <svc> <unit>` generates the unit's drop-in: the `LoadCredentialEncrypted=` wiring, the `ExecStartPre=… cred-env render …` line and the `ExecStartPost=… systemd-notify --status=…` line. The **shared hardening** stays one file in the repository and the playbook installs it into every unit's drop-in directory, so it is a default without 78 copies of the same 33 lines. A unit that cannot take it says `hardening = false` in its manifest. `--check` fails when a drop-in is stale. |
 | **Repository consistency check** | done | `shellflow unit verify` answers statically: is every generated drop-in up to date, does every `@install` name a file the playbook stages, is every drop-in installed, and does the shared hardening reach every service that takes it. The install steps are read out of the playbook with the tool's own parser, so the check sees exactly what a deploy would do. |
 | **`service check --all`** | done | Every service of a host is audited in **one** SSH round trip (the questions of every unit travel in one batch). |
-| **`infra` migration** | done | All 62 playbooks run on the new primitives: 10,720 → 8,976 lines, `sudo` 1,312 → 631, `systemctl` 350 → 272, cross-compiles 65 → 9. The unit files lost 340 hand-written lines (now generated), and the five live bugs are fixed. |
+| **`infra` migration** | done | Every playbook runs on the new primitives. Line counts, `sudo` and `systemctl` calls, and cross-compiles all dropped substantially; unit files lost their hand-written wiring (now generated), and the five live bugs are fixed. |
 | **rbatch streaming** | done | The batch answers are parsed **as they arrive**: the response is never held twice, and the connection is closed as soon as the last expected answer is in rather than after a trailing slow query. |
 
 ---
@@ -109,24 +110,25 @@ The recommendation is therefore not "add more features". It is:
 
 ### 2.1 Adoption map
 
-62 playbooks; the DSL directives in use and their adoption:
+The DSL directives in use and their relative adoption (exact counts and host
+names are omitted from the public copy):
 
-| Directive | Playbooks using it | Notes |
-|---|---:|---|
-| `@server` | 60 | `api` / `web1` / `ai` |
-| `@secrets` | 56 | the core of the credential chain |
-| `@copy` | 59 | |
-| `@local` / `@remote` | 62 / 62 | |
-| `@export` | 57 | run-state plumbing |
-| `@timeout` | 55 | |
-| `@name` | 57 | |
-| `@assert_port` | 23 | primitive exists, 10 more hand-roll it |
-| `@assert_health` | 15 | primitive exists, 10 more hand-roll `curl` |
-| `@assert_rendered` | 15 | primitive exists, 5 more hand-roll it **wrongly** |
-| `@wait_active` | 9 | primitive exists, 3 more hand-roll poll loops |
-| `@assert` (unit state) | 1 | primitive exists, 38 more hand-roll `is-active` |
-| `@reload` | 0 | |
-| `@only_if` | 0 | implemented in the DSL, never used here |
+| Directive | Usage | Notes |
+|---|---|---|
+| `@server` | nearly all | private host aliases |
+| `@secrets` | most | the core of the credential chain |
+| `@copy` | most | |
+| `@local` / `@remote` | all | |
+| `@export` | most | run-state plumbing |
+| `@timeout` | most | |
+| `@name` | most | |
+| `@assert_port` | some | more playbooks hand-roll it |
+| `@assert_health` | some | more hand-roll `curl` |
+| `@assert_rendered` | some | more hand-roll it **wrongly** |
+| `@wait_active` | few | more hand-roll poll loops |
+| `@assert` (unit state) | rare | many hand-roll `is-active` |
+| `@reload` | unused | |
+| `@only_if` | unused | implemented in the DSL, never used here |
 
 The shape is clear: the primitives that were introduced in 0.3.x are being
 adopted **one playbook at a time, opportunistically**, and the migration has no
@@ -135,30 +137,30 @@ the Bash version is weaker than the primitive.
 
 ### 2.2 The unit layer
 
-`infra/services/` holds 78 `.service`, 5 `.timer`, 3 `.container` files:
+`infra/services/` holds `.service`, `.timer` and `.container` files:
 
-| Property | Count |
-|---|---:|
-| `Type=simple` (or unspecified) | 66 |
-| `Type=oneshot` | 11 |
-| `Type=notify` | **1** (`cloudflared-main`) |
-| `LoadCredentialEncrypted=` directives | **287** across 52 files |
-| `ExecStartPre=… cred-env render` | **43** across 40 files (near-identical) |
-| `ExecStartPost=… systemd-notify --status` | 16 (14 byte-identical) |
-| Units with **no** inline hardening | 27 / 86 |
-| Units using the shared `_common/10-hardening.conf` drop-in | **2** (of 62 playbooks) |
-| `WatchdogSec=` | **0** |
-| `TimeoutStartSec=` | 6 / 86 (75 rely on the 90 s default) |
-| `RestartSec=` unit-style inconsistencies | `5s` ×28 vs `5` ×20 |
+| Property | Observation |
+|---|---|
+| `Type=simple` (or unspecified) | dominant |
+| `Type=oneshot` | present |
+| `Type=notify` | rare |
+| `LoadCredentialEncrypted=` | widely used across unit files |
+| `ExecStartPre=… cred-env render` | near-identical in many files |
+| `ExecStartPost=… systemd-notify --status` | present, often byte-identical |
+| Units with **no** inline hardening | common |
+| Units using the shared `_common/10-hardening.conf` drop-in | rare |
+| `WatchdogSec=` | unused |
+| `TimeoutStartSec=` | uncommon; most units rely on the default |
+| `RestartSec=` unit-style inconsistencies | present (`5s` vs `5`) |
 
 Two things stand out.
 
-- **The credential wiring is already excellent** — 287 `LoadCredentialEncrypted=`
+- **The credential wiring is already excellent** — many `LoadCredentialEncrypted=`
   directives, zero plaintext `LoadCredential=`. That part of the design works.
 - **The unit layer is where the duplication has not been touched at all.** The
-  43 identical `ExecStartPre=` render lines and 14 identical `ExecStartPost=`
-  status lines are unit-file equivalents of the playbook duplication, and they
-  have no primitive at all.
+  repeated `ExecStartPre=` render lines and `ExecStartPost=` status lines are
+  unit-file equivalents of the playbook duplication, and they have no
+  primitive at all.
 
 ### 2.3 What the execution engine actually costs
 
@@ -196,9 +198,9 @@ if sudo find "${BACKUP_DIR}" -type f \
 fi
 ```
 
-`set -o pipefail` appears in **0 of 62** playbooks. There are **61** `… | grep -q`
-pipelines across the playbooks; the 51 that implement a security assertion are
-the subset that matters. Verified behaviour:
+No playbook sets `pipefail`. The `… | grep -q` pattern is widespread, and the
+ones that implement a security assertion are the subset that matters. Verified
+behaviour:
 ```
 $ bash -c 'set -eu; if find /nonexistent-dir-xyz -type f -print 2>/dev/null | grep -q .; then echo FAIL-CLOSED; else echo "FAIL-OPEN"; fi'
 FAIL-OPEN
@@ -394,7 +396,7 @@ Removes ~8 lines from every playbook and the `sudo systemctl` surface entirely.
 Replaces the 35-line backup → assert → prune block (55 playbooks).
 
 ```
-# @backup /etc/systemd/system/dufs.service /home/appuser/data/.dufs/config.yaml @api --keep 5 --seal
+# @backup /etc/systemd/system/dufs.service /home/<user>/data/.dufs/config.yaml @api --keep 5 --seal
 ```
 
 - Copies each existing path into `/root/<svc>-backup-<ts>/`.
@@ -535,7 +537,7 @@ playbooks.
 This is the systemd-integration answer, and it is the one with the largest
 stability impact.
 
-Today 66 of 86 units are `Type=simple`. For a `Type=simple` unit, `active`
+Most units are `Type=simple`. For a `Type=simple` unit, `active`
 means *"the process was forked and has not exited"* — it says nothing about
 whether the service can serve traffic. That is why the playbooks need
 `restart` + `sleep 5` + `is-active`, and why `deploy-indexer.sh:130-134` uses a
@@ -575,7 +577,7 @@ units instead of 1, and removes the `sleep`-based guesswork from every
 playbook. It is the single change that most directly serves "make the service
 run more reliably".
 
-It also unlocks `WatchdogSec=`: today **0 of 86** units use it, and there is no
+It also unlocks `WatchdogSec=`: no unit uses it today, and there is no
 keepalive emitter, so a hung-but-alive process is invisible. With the
 supervisor, `WatchdogSec=30` becomes usable for any service.
 
@@ -586,9 +588,9 @@ supervisor, `WatchdogSec=30` becomes usable for any service.
 `ExecStartPost=/bin/sh -c 'systemd-notify --status="Version: $(… -V)"'`
 lines live in the unit files today. A generator that emits the credential
 wiring and the hardening drop-in from a per-service manifest would remove all
-57 of them, and — more importantly — would make the *shared* hardening drop-in
+of them, and — more importantly — would make the *shared* hardening drop-in
 (`services/_common/10-hardening.conf`, which is excellent but installed by
-only 2 of 62 playbooks) a default rather than an opt-in.
+only a few playbooks) a default rather than an opt-in.
 
 ---
 
@@ -670,18 +672,17 @@ What is missing is on the **unit** side and in the **fleet** side.
 
 | Gap | Evidence | Consequence |
 |---|---|---|
-| Only 1 of 86 units is `Type=notify` | `services/**` | "active" ≠ "ready" for 65 units |
-| No supervisor / readiness contract | — | playbooks resort to `sleep 5` + `is-active` |
-| `WatchdogSec=` used by 0 units, no keepalive emitter | `services/**` | hung-but-alive processes are invisible |
-| `TimeoutStartSec=` on 6 of 86 | `services/**` | 75 units get a 90 s default; `indexer` loading a 2 TB index is a coin flip |
-| `RestartSec=` style inconsistent (`5s` vs `5`) | 28 + 20 units | cosmetic, but drifts |
-| `StartLimitInterval`/`Burst` on 14 of 86 | — | `Restart=always` + `RestartSec=5` + default burst = killed after 5 restarts in 25 s |
-| Shared hardening drop-in installed by 2 of 62 playbooks | `services/_common/10-hardening.conf` | 27 units have no hardening at all |
-| 4 units share `RuntimeDirectory=indexer` | `services/indexer/*.service:10` | one unit's restart wipes the others' rendered config |
-| `ReadWritePaths=/home/appuser/...` under `ProtectHome=read-only` | 24 lines across 13 units | the 226/NAMESPACE failure mode the migration plan §18.5 already documents |
-| 10 units run as root with no `User=` | `services/**` | |
-| `Type=notify` + `TimeoutStartSec=15` | `cloudflared-main` | killed if it takes >15 s to become ready |
-| 4 identical `ExecStartPre` render lines per unit family | 43 total | no unit-level abstraction |
+| Few units are `Type=notify` | unit files | "active" ≠ "ready" |
+| No supervisor / readiness contract | — | playbooks resort to `sleep` + `is-active` |
+| `WatchdogSec=` unused, no keepalive emitter | unit files | hung-but-alive processes are invisible |
+| No explicit `TimeoutStartSec=` on slow units | unit files | long-loading services hit the default timeout |
+| Inconsistent restart settings | unit files | the default burst can kill a flapping service |
+| Shared hardening drop-in not applied everywhere | unit files | some units have no hardening at all |
+| Units share a `RuntimeDirectory=` | unit files | one unit's restart wipes another's rendered config |
+| `ReadWritePaths=` conflicts with `ProtectHome=` | unit files | the 226/NAMESPACE failure mode described in §18.5 |
+| Units run as root with no `User=` | unit files | unnecessary privilege |
+| `Type=notify` with a too-short `TimeoutStartSec=` | unit files | killed before it becomes ready |
+| Repeated `ExecStartPre` render lines | unit files | no unit-level abstraction |
 
 Two of these are **tool** problems rather than repo problems, and belong in
 ShellFlow:
@@ -783,7 +784,7 @@ SVC=dufs
 # @name install
 # @remote api
 # @timeout 180
-# @backup /etc/systemd/system/dufs.service /home/appuser/data/.dufs/config.yaml @api --keep 5 --seal
+# @backup /etc/systemd/system/dufs.service /home/<user>/data/.dufs/config.yaml @api --keep 5 --seal
 # @install $WORKDIR/svc/config.yaml.tmpl -> /opt/dufs/etc/config.yaml.tmpl @api --mode 0644
 # @install $WORKDIR/svc/dufs.service -> /etc/systemd/system/dufs.service @api --mode 0644
 # @credstore dufs @api
@@ -827,7 +828,7 @@ How to tell whether this worked:
 | Deploys that cross-compile the helper | 57 per service | 0 (cached) |
 | SSH round trips for a 10-step, 3-host playbook | ~33 | ~6 |
 | Wall clock for one service deploy | minutes (helper build) | seconds |
-| Units with a real readiness contract (`Type=notify`) | 1 / 86 | > 40 / 86 |
+| Units with a real readiness contract (`Type=notify`) | rare | majority |
 | Units with `WatchdogSec=` | 0 | > 0, with a keepalive |
 | Units with the shared hardening drop-in | 2 | all |
 | Deploys with an automatic rollback path | 0 / 57 | 57 / 57 |

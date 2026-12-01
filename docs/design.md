@@ -124,7 +124,7 @@ All other lines (including plain comments) belong to the current block.
 | `@assert` | `# @assert <unit> [@<target>] [<state>]` | Assert the unit's `ActiveState` on the target (default `active`). The target is inherited from the previous step when it is not given. A failed assertion fails the step (script class) |
 | `@assert_health` | `# @assert_health <url> [@<target>] [--expect CODES] [--method M] [--body D] [--header H]` | Assert that the URL answers with an accepted HTTP status (any 2xx/3xx by default; `--expect` takes exact codes and classes such as `2xx`). `--method`/`--body`/`--header` cover endpoints that only answer POST. The probe waits (up to the step's timeout) on the target, so a service that was just started is not failed for the wrong reason. The target is inherited from the previous step |
 | `@assert_port` | `# @assert_port <port>[,<port>…] [@<target>] [--udp]` | Assert that the ports are listening, waiting up to the step's timeout (in one round trip, not one per poll). `--udp` checks the UDP sockets. The target is inherited from the previous step |
-| `@assert_port_free` | `# @assert_port_free <port>[,<port>…] [@<target>]` | Assert that the ports have no listener. A conflict names the occupant (the listening process, `nft` DNAT rules, container publish mappings) instead of just "address in use" |
+| `@assert_port_free` | `# @assert_port_free <port>[,<port>…] [@<target>]` | Assert that the ports have no listener. Requires `ss` and `grep` on the target; a target without them fails the assertion rather than reporting a free port. A conflict names the occupant (the listening process, `nft` DNAT rules, container publish mappings) instead of just "address in use" |
 | `@assert_enabled` | `# @assert_enabled <unit> <enabled\|disabled\|static\|masked> [@<target>]` | Assert the unit's boot state. The expected state is declared next to the unit, so enablement drift fails the deploy instead of waiting for a reboot surprise |
 | `@assert_rendered` | `# @assert_rendered <path> [@<target>]` | Assert that the file exists and holds no unexpanded `${…}` placeholder. The target is inherited from the previous step |
 | `@assert_no_leak` | `# @assert_no_leak <unit> [@<target>] [--lines N]` | Assert that no credential **value** of the unit's store appears in its journal, its command line, or its environment. The check is value-based: the target-side helper decrypts the store and compares, so a playbook needs no per-service regular expression and the plaintext never reaches the script, the command line, or the log |
@@ -138,8 +138,8 @@ All other lines (including plain comments) belong to the current block.
 | `@service` | `# @service <unit> @<target> [--enable] [--restart] [--reload] [--wait] [--verify] [--force-start]` | Drive the unit's lifecycle: verify the installed unit, reload the manager, enable it, restart it, wait for it to be ready. `--restart` restarts a unit that was **running** and leaves a unit that was not running alone — restarting an inactive unit *starts* it, which is the opposite of what an operator who keeps a unit stopped wants. `--force-start` overrides that deliberately |
 | `@reload` | `# @reload <unit> @<target> [--signal SIG] [--wait] [--timeout SECS]` | Reload a unit through its own `ExecReload=` (or an explicit `--signal`); `--wait` waits for readiness. A reload that cannot be performed fails instead of degrading into a restart |
 | `@unit_inventory` | `# @unit_inventory [@<target>]` | List the units installed on the target. A **report**, not a gate: a pre-existing finding must never block an unrelated deploy |
-| `@release` | `# @release <owner/repo> @<target> --installed-cmd CMD --asset PATTERN --to DIR [--base-url URL]` | Track a GitHub release: resolve the newest tag (via the `releases/latest` redirect, falling back to the API), compare against the installed binary, and download the matching asset only on drift. `{tag}`/`{version}` expand to the `v`-prefixed/bare tag; the install is atomic; an unresolvable release skips instead of failing. `--base-url` overrides the download host for vendor CDNs |
-| `@build` | `# @build <repo-url> @<target> --ref REF --build CMD --artifacts A… --install-dirs D… [--prep CMD] [--workdir DIR] [--units U…] [--version-flag F] [--min-free-gb N]` | Build a pinned ref from source on the target: fetch and detached-checkout, native build, disk guard, fresh-binary preflight (declared flag first, then the flag chain), backup, atomic install, restart-only-running units, auto-rollback (old binary restored, unit re-started) on restart failure. Artifacts support `path=name` renames. `--prep` runs at the repo root after checkout (e.g. submodule init). `--workdir` builds inside an existing checkout instead of cloning (for cross-repo path deps); checkout there is never forced |
+| `@release` | `# @release <owner/repo> @<target> --installed-cmd CMD --asset PATTERN --to DIR [--base-url URL] [--sha256 HEX]` | Track a GitHub release: resolve the newest tag (via the `releases/latest` redirect, falling back to the API), compare against the installed binary, and download the matching asset only on drift. `{tag}`/`{version}` expand to the `v`-prefixed/bare tag; the install is atomic; an unresolvable release skips instead of failing. `--base-url` overrides the download host for vendor CDNs and must be `https`; `--sha256` verifies the downloaded asset before extraction |
+| `@build` | `# @build <repo-url> @<target> --ref REF --build CMD --artifacts A… --install-dirs D… [--prep CMD] [--workdir DIR] [--units U…] [--version-flag F] [--min-free-gb N] [--allow-branch]` | Build a pinned ref from source on the target: fetch and detached-checkout, native build, disk guard, fresh-binary preflight (declared flag first, then the flag chain), backup, atomic install, restart-only-running units, auto-rollback (old binary restored, unit re-started) on restart failure. `REF` must be a 4–40 character commit id; a branch or tag requires `--allow-branch` because it can move. Artifacts support `path=name` renames. `--prep` runs at the repo root after checkout (e.g. submodule init). `--workdir` builds inside an existing checkout instead of cloning (for cross-repo path deps); checkout there is never forced |
 | `@toolchain` | `# @toolchain <tool,…> @<target>` | Update language toolchains (`os`, `aur`, `rustup`, `cargo`, `go`, `npm`, `pipx`, `uv`, `foundry`, `proto`, `gh`). Each missing tool reports SKIP; any failed update fails the step. The per-tool quirks (AUR never under sudo, `uv tool upgrade --all`, foundry skipped while `anvil` runs) are owned by the runner |
 | `@image` | `# @image <image…> @<target> [--prune]` | Pull container images (podman, then docker), compare digests before/after, report MOVED/SAME/FAIL per image |
 
@@ -688,8 +688,8 @@ OPTIONS:
                               @timeout overrides it per step]
       --output <MODE>         stream (default) | grouped — print each host's
                               logs as one block when that host finishes
-      --mask-min-len <N>      Minimum @secrets value length that is masked;
-                              defaults to $SHELLFLOW_MASK_MIN_LEN, else 6
+      --mask-min-len <N>      Minimum @secrets/@env value length masked
+                              globally; defaults to $SHELLFLOW_MASK_MIN_LEN, else 6
   -l, --log-file <PATH>       Append every streamed line (tagged host+stream)
                               to a file for audit (run path only)
       --no-color              Disable ANSI colors
@@ -1751,9 +1751,13 @@ masking applies only to values of length ≥ a threshold. The threshold
 defaults to `6` and is configurable via `$SHELLFLOW_MASK_MIN_LEN` (or
 `--mask-min-len` on `run`, which takes precedence). An unparsable or negative
 `$SHELLFLOW_MASK_MIN_LEN` falls back to `6` rather than failing the run.
-Explicit `@env KEY=value` literals keep their unconditional masking, and a
-value captured by `@export` is masked the same way unless the playbook says
-`--public` (§7.6). Nothing about masking depends on the variable's name.
+Below the threshold, a `@secrets` value is redacted only where it stands alone
+as a token or appears as `KEY=value`. Explicit `@env KEY=value` literals use
+the same threshold: at or above it they are masked everywhere, below it they
+are redacted only in the `KEY=value` form (a bare token like `1` must not
+rewrite step numbers and exit codes). A value captured by `@export` follows
+the `@secrets` rules unless the playbook says `--public` (§7.6). Nothing
+about masking depends on the variable's name.
 
 Masking covers host lines, payload previews, and `--log-file` output through
 the existing `Ui` path; secrets never appear in any spawned argv. Every path
@@ -1997,3 +2001,40 @@ and every unit references it:
   set, executable bit, overwrite refusal, name validation, generated playbook
   passes `-k` end-to-end with a real encrypted env) and `secret keys-check`
   (match/mismatch/no-files cases).
+
+### S13. Key rotation and incident response
+
+Re-encrypting a ciphertext is **not** revocation. An attacker who held the old
+age identity keeps every old ciphertext copy (git history, clones, backups) and
+can still decrypt every value that existed at the time of the leak. Treat a
+leaked identity as a leak of all values ever encrypted to it, and rotate the
+values at their providers as well.
+
+Utilities:
+
+- `shellflow keys generate -o NEW` writes a new identity, refusing to overwrite.
+- `shellflow secret reencrypt -i OLD [--check-identity NEW] -r NEW_RECIPIENT DIR`
+  walks `*.env.age`, skips files the new key already opens, decrypts the rest
+  with every identity in the old file, and re-encrypts before an atomic
+  replace. With `--check-identity`, every rewritten file is decrypted again and
+  compared first. A file that neither key opens is reported and fails the
+  command without touching the others. `--dry-run` reports what would change.
+- `shellflow secret set -i OLD -r NEW_RECIPIENT FILE KEY` reads the value from
+  stdin and rewrites one key without an editor or a plaintext temp file; the
+  env file is rebuilt from its parsed pairs (comments are not preserved).
+- `shellflow secret find-duplicates DIR` finds values shared across files:
+  those files form one rotation group.
+
+An identity file may hold several `AGE-SECRET-KEY-1…` lines; every one is tried
+in order, so a new key placed first and an old key second bridges the rotation.
+
+Target-side stores need no action when only the age key changes: the values are
+the same, so the seal fingerprint is unchanged. When a value changes, the next
+deploy re-seals because the fingerprint covers values, host key and ciphertext
+digests; `host credstore` also decrypts the store before reporting agreement,
+and `@assert_no_leak` fails closed when decryption fails.
+
+Incident sequence: revoke values at their providers; re-encrypt the files with
+`secret reencrypt --check-identity NEW`; verify with `secret find-duplicates -i NEW`
+and `secret keys-check`; deploy each affected service (`@credstore` re-seals) and
+restart its unit; verify with `@assert_credstore` and `@assert_no_leak`.

@@ -166,6 +166,18 @@ const fn identity_fault(owner: u32, mode: u32, euid: u32) -> Option<IdentityFaul
 /// [`SecretsError::InvalidIdentity`] when no `AGE-SECRET-KEY-1…` line is found,
 /// the key does not parse, or the file is readable by other local users.
 pub fn load_x25519_identity(path: &Path) -> Result<age::x25519::Identity, SecretsError> {
+    load_x25519_identities(path)?.into_iter().next().ok_or_else(|| SecretsError::InvalidIdentity {
+        path: path.display().to_string(),
+        reason: "no `AGE-SECRET-KEY-1…` line found".to_string(),
+    })
+}
+
+/// Load every X25519 identity in a file, in file order.
+///
+/// An age identity file may hold several identities — the standard way to
+/// bridge a key rotation is to list the new key first and the old one second.
+/// Only using the first line made such a file useless during the transition.
+pub fn load_x25519_identities(path: &Path) -> Result<Vec<age::x25519::Identity>, SecretsError> {
     // The file is opened once and inspected through the open descriptor.
     // Stat-then-open would allow the file to be replaced in between, so the
     // mode that was checked could belong to a different file than the one
@@ -206,18 +218,22 @@ pub fn load_x25519_identity(path: &Path) -> Result<age::x25519::Identity, Secret
         SecretsError::ReadIdentity { path: path.display().to_string(), source }
     })?;
 
-    let line = content.lines().map(str::trim).find(|l| l.starts_with("AGE-SECRET-KEY-"));
-    let Some(line) = line else {
+    let mut identities = Vec::new();
+    for line in content.lines().map(str::trim).filter(|l| l.starts_with("AGE-SECRET-KEY-")) {
+        identities.push(age::x25519::Identity::from_str(line).map_err(|reason| {
+            SecretsError::InvalidIdentity {
+                path: path.display().to_string(),
+                reason: reason.to_string(),
+            }
+        })?);
+    }
+    if identities.is_empty() {
         return Err(SecretsError::InvalidIdentity {
             path: path.display().to_string(),
             reason: "no `AGE-SECRET-KEY-1…` line found".to_string(),
         });
-    };
-
-    age::x25519::Identity::from_str(line).map_err(|reason| SecretsError::InvalidIdentity {
-        path: path.display().to_string(),
-        reason: reason.to_string(),
-    })
+    }
+    Ok(identities)
 }
 
 /// Generate a new identity and atomically write it to `path` (mode `0600`).
@@ -270,8 +286,10 @@ pub fn generate_identity(path: &Path) -> Result<age::x25519::Identity, SecretsEr
     // enforced by the filesystem instead of a check-then-write race.
     // The rendered key is the master key: keep it in a buffer that is
     // scrubbed on drop even on the error paths below it.
-    let secret = Zeroizing::new(identity.to_string());
-    crate::fsx::write_new_file(path, secret.expose_secret().as_bytes(), 0o600)?;
+    // A trailing newline makes identity files composable: concatenation is
+    // the standard way to keep the new and old key during a rotation.
+    let secret = Zeroizing::new(format!("{}\n", identity.to_string().expose_secret()));
+    crate::fsx::write_new_file(path, secret.as_bytes(), 0o600)?;
 
     Ok(identity)
 }
@@ -352,6 +370,16 @@ mod tests {
         let metadata = fs::metadata(&path).expect("stat");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_generated_identity_file_ends_with_a_newline() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("keys.txt");
+        generate_identity(&path).expect("generate");
+        let content = fs::read_to_string(&path).expect("read");
+        assert!(content.ends_with('\n'), "identities must concatenate with `cat`");
+        assert_eq!(content.lines().count(), 1);
     }
 
     #[test]

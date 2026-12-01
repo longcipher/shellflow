@@ -11,10 +11,10 @@ use std::{
 use eyre::{Result, WrapErr, bail, eyre};
 use shellflow_secrets::{
     Identity,
-    crypto::{decrypt_bytes, decrypt_string, encrypt_bytes},
+    crypto::{decrypt_bytes_with, decrypt_string_with, encrypt_bytes},
     env::parse_env_file,
     error::SecretsError,
-    identity::{effective_identity_path, load_x25519_identity},
+    identity::{effective_identity_path, load_x25519_identities},
     recipients::collect_recipients,
 };
 use zeroize::Zeroizing;
@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 use crate::{
     cli::{
         SecretCmd, SecretCredsArgs, SecretDecryptArgs, SecretEditArgs, SecretEncryptArgs,
-        SecretFindDuplicatesArgs, SecretKeysCheckArgs,
+        SecretFindDuplicatesArgs, SecretKeysCheckArgs, SecretReencryptArgs, SecretSetArgs,
     },
     fsx::write_secret_file,
 };
@@ -43,6 +43,8 @@ pub(crate) fn run(cmd: &SecretCmd) -> Result<()> {
         SecretCmd::Creds(args) => creds(args),
         SecretCmd::KeysCheck(args) => keys_check(args),
         SecretCmd::FindDuplicates(args) => find_duplicates(args),
+        SecretCmd::Reencrypt(args) => reencrypt(args),
+        SecretCmd::Set(args) => set(args),
     }
 }
 
@@ -77,28 +79,51 @@ fn write_output(output: Option<&Path>, data: &[u8]) -> Result<()> {
 
 fn encrypt(args: &SecretEncryptArgs) -> Result<()> {
     let plain = read_input(args.file.as_deref())?;
+    if plain.is_empty() {
+        bail!(
+            "refusing to encrypt an empty plaintext (use an explicit empty file only when intended)"
+        );
+    }
     let recipients = collect_recipients(&args.recipients, args.recipients_dir.as_deref())?;
+    if recipients.is_empty() {
+        bail!("no recipients given: the file would be unreadable by everyone");
+    }
+    let identities = match args.identity.as_deref() {
+        Some(path) => Some(load_identities(Some(path))?),
+        None => None,
+    };
     let cipher = encrypt_bytes(&plain, &recipients).map_err(eyre::Report::msg)?;
+    if let Some(identities) = &identities {
+        let mine: Vec<String> = identities.iter().map(|id| id.to_public().to_string()).collect();
+        if !recipients.iter().any(|r| mine.contains(&r.to_string())) {
+            bail!(
+                "the recipient list does not include an identity you hold; \
+                 encrypting to it would destroy this plaintext (pass `-i` with your key, \
+                 or add your `age1…` recipient)"
+            );
+        }
+        let back = decrypt_bytes_with(&cipher, identities).map_err(eyre::Report::msg)?;
+        if back.as_slice() != plain.as_slice() {
+            bail!("the ciphertext does not round-trip to the plaintext; nothing was written");
+        }
+    }
     write_output(args.output.as_deref(), &cipher)?;
     Ok(())
 }
 
 fn decrypt(args: &SecretDecryptArgs) -> Result<()> {
     let cipher = read_input(args.file.as_deref())?;
-    let identity = load_identity(args.identity.as_deref())?;
-    let plain = decrypt_bytes(&cipher, &identity).map_err(eyre::Report::msg)?;
+    let identities = load_identities(args.identity.as_deref())?;
+    let plain = decrypt_bytes_with(&cipher, &identities).map_err(eyre::Report::msg)?;
     write_output(args.output.as_deref(), &plain)?;
     Ok(())
 }
 
-/// Load the X25519 identity for the effective `-i` / `$SHELLFLOW_AGE_IDENTITY` /
+/// Load every identity in the effective `-i` / `$SHELLFLOW_AGE_IDENTITY` /
 /// `~/.config/age/keys.txt` path.
-///
-/// Shared by every subcommand that decrypts, so the identity path is resolved
-/// and reported the same way everywhere.
-pub(crate) fn load_identity(explicit: Option<&Path>) -> Result<Identity> {
+pub(crate) fn load_identities(explicit: Option<&Path>) -> Result<Vec<Identity>> {
     let id_path = effective_identity_path(explicit).map_err(|err| eyre!("{err}"))?;
-    load_x25519_identity(&id_path).map_err(|err| eyre!("{err} (identity: {})", id_path.display()))
+    load_x25519_identities(&id_path).map_err(|err| eyre!("{err} (identity: {})", id_path.display()))
 }
 
 /// Run the user's editor on a file without invoking a shell.
@@ -142,25 +167,26 @@ fn edit(args: &SecretEditArgs) -> Result<()> {
     }
 
     let cipher = read_input(Some(&args.file))?;
-    let identity = load_identity(args.identity.as_deref())?;
+    let identities = load_identities(args.identity.as_deref())?;
     // The age format is anonymous, so the recipient list is the *only* thing
     // that decides who can read the file. Re-encrypting to a list that omits
     // the operator would lock them out of their own secret — silently, and
     // with no way back. Refuse before the plaintext is staged.
-    let own_public = identity.to_public().to_string();
-    if !recipients.iter().any(|recipient| recipient.to_string() == own_public) {
+    let own_public: Vec<String> = identities.iter().map(|id| id.to_public().to_string()).collect();
+    if !recipients.iter().any(|recipient| own_public.contains(&recipient.to_string())) {
         bail!(
-            "the recipient list does not include your own public key ({own_public}); \
-             re-encrypting would lock you out of this file"
+            "the recipient list does not include a public key you hold ({}, ...); \
+             re-encrypting would lock you out of this file",
+            own_public.first().map_or("", String::as_str)
         );
     }
-    let plain = decrypt_bytes(&cipher, &identity).map_err(eyre::Report::msg)?;
+    let plain = decrypt_string_with(&cipher, &identities).map_err(eyre::Report::msg)?;
 
     // The staging file holds plaintext, so its lifetime is bound to a guard
     // rather than to the happy path: a failed editor or a failed re-encrypt
     // must still remove it.
     let temp = TempPlaintext(temp_plaintext_path());
-    temp.write(&plain).wrap_err("failed to write temporary plaintext")?;
+    temp.write(plain.as_bytes()).wrap_err("failed to write temporary plaintext")?;
 
     let temp_path = temp.path().to_path_buf();
     let result = (|| -> Result<()> {
@@ -225,10 +251,33 @@ impl TempPlaintext {
 
 impl Drop for TempPlaintext {
     fn drop(&mut self) {
-        if let Err(err) = fs::remove_file(&self.0) &&
-            err.kind() != std::io::ErrorKind::NotFound
+        // Editors create sibling files: Emacs `file~`, vim swap files. Those
+        // hold the same plaintext and must not outlive the edit either.
+        let Some(base) = self.0.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return;
+        };
+        let mut leftovers = vec![self.0.clone()];
+        if let Some(parent) = self.0.parent() &&
+            let Ok(entries) = fs::read_dir(parent)
         {
-            eprintln!("warning: failed to remove temporary plaintext {}: {err}", self.0.display());
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(&format!("{base}~")) ||
+                    name.starts_with(&format!(".{base}.swp"))
+                {
+                    leftovers.push(entry.path());
+                }
+            }
+        }
+        for path in leftovers {
+            if let Err(err) = fs::remove_file(&path) &&
+                err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "warning: failed to remove temporary plaintext {}: {err}",
+                    path.display()
+                );
+            }
         }
     }
 }
@@ -244,8 +293,8 @@ impl Drop for TempPlaintext {
 /// plaintext is not a valid env file.
 pub(crate) fn credential_key_set(file: &Path, identity: Option<&Path>) -> Result<Vec<String>> {
     let cipher = read_input(Some(file))?;
-    let identity = load_identity(identity)?;
-    let plain = decrypt_string(&cipher, &identity).map_err(eyre::Report::msg)?;
+    let identities = load_identities(identity)?;
+    let plain = decrypt_string_with(&cipher, &identities).map_err(eyre::Report::msg)?;
     let mut keys: Vec<String> = parse_env_file(&plain)
         .map_err(eyre::Report::msg)?
         .into_iter()
@@ -257,8 +306,8 @@ pub(crate) fn credential_key_set(file: &Path, identity: Option<&Path>) -> Result
 
 fn creds(args: &SecretCredsArgs) -> Result<()> {
     let cipher = read_input(Some(&args.file))?;
-    let identity = load_identity(args.identity.as_deref())?;
-    let plain = decrypt_string(&cipher, &identity).map_err(eyre::Report::msg)?;
+    let identities = load_identities(args.identity.as_deref())?;
+    let plain = decrypt_string_with(&cipher, &identities).map_err(eyre::Report::msg)?;
     for (key, _) in parse_env_file(&plain).map_err(eyre::Report::msg)? {
         match &args.store_dir {
             // Per-service store: `ImportCredential=` searches only the flat
@@ -313,7 +362,7 @@ fn keys_check(args: &SecretKeysCheckArgs) -> Result<()> {
         bail!("no *.env.age files under `{}`", args.dir.display());
     }
 
-    let identity = load_identity(args.identity.as_deref())?;
+    let identities = load_identities(args.identity.as_deref())?;
 
     let mut reference: Option<(String, Vec<String>)> = None;
     for file in &files {
@@ -324,7 +373,7 @@ fn keys_check(args: &SecretKeysCheckArgs) -> Result<()> {
             .unwrap_or_else(|| file.display().to_string());
         let cipher =
             fs::read(file).wrap_err_with(|| format!("failed to read `{}`", file.display()))?;
-        let plain = decrypt_string(&cipher, &identity)
+        let plain = decrypt_string_with(&cipher, &identities)
             .map_err(|err| eyre!("{err} (`{}`)", file.display()))?;
         let mut keys: Vec<String> = parse_env_file(&plain)
             .map_err(|err| eyre!("`{}`: {err}", file.display()))?
@@ -395,13 +444,13 @@ fn find_duplicates(args: &SecretFindDuplicatesArgs) -> Result<()> {
     if files.is_empty() {
         bail!("no *.env.age files under `{}`", args.dir.display());
     }
-    let identity = load_identity(args.identity.as_deref())?;
+    let identities = load_identities(args.identity.as_deref())?;
 
     let mut locations: Vec<(String, String)> = Vec::new();
     for file in &files {
         let cipher =
             fs::read(file).wrap_err_with(|| format!("failed to read `{}`", file.display()))?;
-        let plain = decrypt_string(&cipher, &identity)
+        let plain = decrypt_string_with(&cipher, &identities)
             .map_err(|err| eyre!("{err} (`{}`)", file.display()))?;
         let pairs = parse_env_file(&plain).map_err(|err| eyre!("`{}`: {err}", file.display()))?;
         for (key, value) in pairs {
@@ -491,6 +540,177 @@ fn collect_env_age_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// Re-encrypt a tree of `*.env.age` files from one identity to new recipients.
+///
+/// With `--check-identity`, each file is verified before it replaces the
+/// original: the new ciphertext is decrypted again with that identity and
+/// compared to the plaintext. A file the check identity can already open is
+/// skipped, so a partially rotated tree can be resumed. Unopenable files are
+/// reported and fail the command without touching any file that was already
+/// converted.
+fn reencrypt(args: &SecretReencryptArgs) -> Result<()> {
+    let recipients = collect_recipients(&args.recipients, args.recipients_dir.as_deref())
+        .map_err(eyre::Report::msg)?;
+    if recipients.is_empty() {
+        bail!("no recipients given: the re-encrypted files would be unreadable by everyone");
+    }
+    let identities = load_identities(args.identity.as_deref())?;
+    let check: Option<Vec<Identity>> =
+        args.check_identity.as_deref().map(|path| load_identities(Some(path))).transpose()?;
+
+    let mut files = Vec::new();
+    collect_env_age_files(&args.dir, &mut files)?;
+    files.sort();
+
+    let mut rekeyed = 0;
+    let mut skipped = 0;
+    let mut failed = 0;
+    for file in &files {
+        let cipher = match fs::read(file) {
+            Ok(cipher) => cipher,
+            Err(err) => {
+                crate::ui::report!("failed: {} ({err})", file.display());
+                failed += 1;
+                continue;
+            }
+        };
+        if check.as_ref().is_some_and(|ids| decrypt_string_with(&cipher, ids).is_ok()) {
+            skipped += 1;
+            continue;
+        }
+        let plain = match decrypt_string_with(&cipher, &identities) {
+            Ok(plain) => plain,
+            Err(err) => {
+                crate::ui::report!("failed: {} ({err})", file.display());
+                failed += 1;
+                continue;
+            }
+        };
+        if parse_env_file(&plain).is_ok_and(|pairs| pairs.is_empty()) {
+            crate::ui::report!("failed: {} (no credentials)", file.display());
+            failed += 1;
+            continue;
+        }
+        let new_cipher = match encrypt_bytes(plain.as_bytes(), &recipients) {
+            Ok(cipher) => cipher,
+            Err(err) => {
+                crate::ui::report!("failed: {} ({err})", file.display());
+                failed += 1;
+                continue;
+            }
+        };
+        if let Some(ids) = &check &&
+            !decrypt_string_with(&new_cipher, ids)
+                .is_ok_and(|back| back.as_str() == plain.as_str())
+        {
+            crate::ui::report!("failed: {} (round trip mismatch)", file.display());
+            failed += 1;
+            continue;
+        }
+        if !args.dry_run {
+            write_secret_file(file, &new_cipher)
+                .wrap_err_with(|| format!("failed to write `{}`", file.display()))?;
+        }
+        rekeyed += 1;
+    }
+    crate::ui::report!("rekeyed={rekeyed} skipped={skipped} failed={failed} total={}", files.len());
+    if failed > 0 {
+        bail!("{failed} file(s) could not be re-encrypted");
+    }
+    Ok(())
+}
+
+/// Serialize parsed env pairs back to `KEY=VALUE` lines.
+///
+/// The file is rebuilt from the parsed pairs, so comments are not preserved.
+/// A value that itself starts and ends with the same quote would lose that
+/// quote when the parser strips it back, so it is wrapped in the other quote;
+/// [`set`] re-parses the result and refuses to write anything ambiguous.
+fn serialize_env(pairs: &[(String, String)]) -> Result<String> {
+    let mut out = String::new();
+    for (key, value) in pairs {
+        if value.contains(['\r', '\n']) {
+            bail!("credential `{key}` contains a newline; multi-line values are not supported");
+        }
+        let padded = value.starts_with(char::is_whitespace) || value.ends_with(char::is_whitespace);
+        let quote = if padded {
+            Some('"')
+        } else if is_wrapped(value, '"') {
+            Some('\'')
+        } else if is_wrapped(value, '\'') {
+            Some('"')
+        } else {
+            None
+        };
+        match quote {
+            Some(quote) if value.contains(quote) => {
+                bail!(
+                    "credential `{key}` cannot be represented without changing its value \
+                     (both quote forms conflict)"
+                );
+            }
+            Some(quote) => out.push_str(&format!("{key}={quote}{value}{quote}\n")),
+            None => out.push_str(&format!("{key}={value}\n")),
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `value` starts and ends with `quote`, which the env parser strips
+/// as one surrounding layer.
+fn is_wrapped(value: &str, quote: char) -> bool {
+    value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote)
+}
+
+/// Set one credential from stdin, without an editor or a plaintext temp file.
+fn set(args: &SecretSetArgs) -> Result<()> {
+    if !shellflow_text::is_valid_var_name(&args.key) {
+        bail!("invalid credential name `{}`", args.key);
+    }
+    let recipients = collect_recipients(&args.recipients, args.recipients_dir.as_deref())
+        .map_err(eyre::Report::msg)?;
+    if recipients.is_empty() {
+        bail!("no recipients given");
+    }
+    let identities = load_identities(args.identity.as_deref())?;
+    let mine: Vec<String> = identities.iter().map(|id| id.to_public().to_string()).collect();
+    if !recipients.iter().any(|r| mine.contains(&r.to_string())) {
+        bail!("the recipient list does not include an identity you hold");
+    }
+    let mut value = String::new();
+    std::io::stdin()
+        .read_to_string(&mut value)
+        .wrap_err("cannot read the credential value from stdin")?;
+    let value = value.trim_end_matches(['\r', '\n']).to_string();
+    if value.is_empty() {
+        bail!("refusing to set an empty credential value");
+    }
+
+    let cipher = fs::read(&args.file)
+        .wrap_err_with(|| format!("failed to read `{}`", args.file.display()))?;
+    let plain = decrypt_string_with(&cipher, &identities).map_err(eyre::Report::msg)?;
+    let mut pairs = parse_env_file(&plain).map_err(eyre::Report::msg)?;
+    match pairs.iter_mut().find(|(key, _)| key == &args.key) {
+        Some((_, old)) => *old = value,
+        None => pairs.push((args.key.clone(), value)),
+    }
+    let edited = serialize_env(&pairs)?;
+    // The writer's round-trip check below compares ciphertext to plaintext;
+    // it cannot see a value whose meaning changes when the serialized line is
+    // parsed again (a fully quoted value). Refuse anything ambiguous.
+    let reparsed = parse_env_file(&edited).map_err(eyre::Report::msg)?;
+    if reparsed != pairs {
+        bail!("the serialized env file does not round-trip; nothing was written");
+    }
+    let new_cipher = encrypt_bytes(edited.as_bytes(), &recipients).map_err(eyre::Report::msg)?;
+    let back = decrypt_string_with(&new_cipher, &identities).map_err(eyre::Report::msg)?;
+    if back.as_str() != edited.as_str() {
+        bail!("the ciphertext does not round-trip; nothing was written");
+    }
+    write_secret_file(&args.file, &new_cipher)
+        .wrap_err_with(|| format!("failed to write `{}`", args.file.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -530,8 +750,8 @@ mod tests {
 
     use super::{
         SecretCredsArgs, SecretDecryptArgs, SecretEditArgs, SecretEncryptArgs, SecretKeysCheckArgs,
-        collect_recipients, creds, decrypt, edit, encrypt, keys_check, run_editor,
-        temp_plaintext_path, validate_plaintext_env,
+        collect_recipients, creds, decrypt, edit, encrypt, keys_check, parse_env_file, run_editor,
+        serialize_env, temp_plaintext_path, validate_plaintext_env,
     };
 
     /// Serializes tests that mutate process-global env vars (`VISUAL`,
@@ -558,6 +778,7 @@ mod tests {
     /// Encrypt `plain` to `out` for `recipients`.
     fn encrypt_to(plain: &Path, out: &Path, recipients: Vec<String>) -> Result<(), String> {
         encrypt(&SecretEncryptArgs {
+            identity: None,
             recipients,
             recipients_dir: None,
             output: Some(out.to_path_buf()),
@@ -624,6 +845,43 @@ mod tests {
             assert!(path.exists(), "file must exist while the guard is alive");
         }
         assert!(!path.exists(), "dropping the guard must delete the plaintext");
+    }
+
+    #[test]
+    fn serialize_env_round_trips_quoted_and_padded_values() {
+        let pairs = vec![
+            ("A".to_string(), "\"abc\"".to_string()),
+            ("B".to_string(), "'abc'".to_string()),
+            ("C".to_string(), " padded ".to_string()),
+            ("D".to_string(), "plain".to_string()),
+        ];
+        let text = serialize_env(&pairs).expect("serialize");
+        assert_eq!(parse_env_file(&text).expect("parse"), pairs);
+    }
+
+    #[test]
+    fn serialize_env_rejects_a_value_it_cannot_represent() {
+        // Starts and ends with a double quote and also contains the only
+        // alternate quote form, so neither wrapping is unambiguous.
+        let pairs = vec![("A".to_string(), "\"it's\"".to_string())];
+        assert!(serialize_env(&pairs).is_err());
+    }
+
+    #[test]
+    fn temp_plaintext_cleanup_removes_editor_backups() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("edit.env");
+        let backup = dir.path().join("edit.env~");
+        let swap = dir.path().join(".edit.env.swp");
+        {
+            let temp = super::TempPlaintext(path.clone());
+            temp.write(b"KEY=value\n").expect("write temp plaintext");
+            fs::write(&backup, "backup").expect("backup");
+            fs::write(&swap, "swap").expect("swap");
+        }
+        assert!(!path.exists(), "the staging file must be gone");
+        assert!(!backup.exists(), "the editor backup must be gone");
+        assert!(!swap.exists(), "the editor swap file must be gone");
     }
 
     #[test]
@@ -1011,7 +1269,8 @@ mod tests {
     fn creds_prints_nothing_for_an_empty_env_file() {
         let id = TestIdentity::new();
         let plain = id.dir.path().join("plain.env");
-        write(&plain, "");
+        // A comment-only plaintext is valid ciphertext input but has no keys.
+        write(&plain, "# no keys\n");
         let cipher = id.dir.path().join("empty.env.age");
         encrypt_to(&plain, &cipher, vec![id.recipient.clone()]).expect("encrypt");
 
@@ -1107,7 +1366,7 @@ mod tests {
         let id = TestIdentity::new();
         let dir = id.dir.path().join("svc");
         fs::create_dir_all(&dir).expect("mkdir");
-        host_env(&dir, "api", "", &id.recipient);
+        host_env(&dir, "api", "# no keys\n", &id.recipient);
 
         let err = keys_check(&SecretKeysCheckArgs { identity: Some(id.path.clone()), dir })
             .expect_err("an env file with no keys must fail");

@@ -70,8 +70,8 @@ sudo install -m 0755 "${WORKDIR}/shellflow" /usr/local/bin/shellflow
 sudo install -m 0644 "${WORKDIR}/svc/${SVC}.service" "/etc/systemd/system/${SVC}.service"
 # Credentials: per-service subdir + per-key host-key binding (Rust subcommand;
 # values go via stdin, never argv; works regardless of bash vs zsh login shell).
-# sudo -E is required: the credstore is 0700 root and -E preserves the
-# secrets-injected environment (see the @secrets directive at the top).
+# The helper self-elevates with an exact --preserve-env list; do not add
+# sudo -E here, it would pass every run secret into root's environment.
 /usr/local/bin/shellflow cred-env credstore-install "${SVC}"
 rm -rf "${WORKDIR}/svc" "${WORKDIR}/shellflow"
 echo "==> install complete"

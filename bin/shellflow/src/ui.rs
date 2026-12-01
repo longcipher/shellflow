@@ -78,6 +78,8 @@ struct MaskSet {
     masks: Arc<Vec<String>>,
     /// Below-threshold `(key, value)` pairs, redacted by the narrow rules.
     shorts: Arc<Vec<(String, String)>>,
+    /// Below-threshold `(key, value)` pairs redacted only as `KEY=value`.
+    keyed: Arc<Vec<(String, String)>>,
 }
 
 /// The process-wide mask registry.
@@ -98,21 +100,39 @@ fn mask_set() -> &'static RwLock<Arc<MaskSet>> {
     MASK_SET.get_or_init(Default::default)
 }
 
-/// Register the secret values that every render site must redact.
-///
-/// Called once per run, after the `@secrets` entries are resolved. The mask
-/// set is normalized here (longest-first, de-duplicated) rather than per
-/// output line: the masker runs for every streamed line, so re-sorting a
-/// large `@secrets` set on each call would dominate output throughput.
+/// Install a mask set without keyed entries (tests).
+#[cfg(test)]
 pub(crate) fn install_masks(masks: Vec<String>, shorts: Vec<(String, String)>) {
+    install_masks_full(masks, shorts, Vec::new());
+}
+
+/// Register every mask category in one write.
+///
+/// Called once per run, before step 1. The set is normalized here
+/// (longest-first, de-duplicated) rather than per output line: the masker
+/// runs for every streamed line, so re-sorting a large set on each call would
+/// dominate output throughput.
+///
+/// `keyed` holds below-threshold literal `@env` values: they are redacted
+/// only where they appear as `KEY=value`, because replacing a bare token like
+/// `1` would rewrite step numbers and exit codes.
+fn install_masks_full(
+    masks: Vec<String>,
+    shorts: Vec<(String, String)>,
+    keyed: Vec<(String, String)>,
+) {
     let mut guard = mask_set().write().unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = Arc::new(MaskSet { masks: Arc::new(prepare_masks(&masks)), shorts: Arc::new(shorts) });
+    *guard = Arc::new(MaskSet {
+        masks: Arc::new(prepare_masks(&masks)),
+        shorts: Arc::new(shorts),
+        keyed: Arc::new(keyed),
+    });
 }
 
 /// Register additional secret values discovered **during** the run.
 ///
 /// A local block can pull a value from an external store and `@export` it;
-/// that value was unknown when [`install_masks`] ran before step 1. Without
+/// that value was unknown when the mask set was installed before step 1. Without
 /// this, a later step echoing the value (or `-vvv`'s `bash -x`) would print
 /// it unredacted to the stream and the `--log-file` audit trail. Values are
 /// merged with the existing set and re-normalized (longest-first).
@@ -123,10 +143,14 @@ pub(crate) fn extend_masks(values: Vec<String>, shorts: Vec<(String, String)>) {
     let mut guard = mask_set().write().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut masks = guard.masks.as_ref().clone();
     let mut all_shorts = guard.shorts.as_ref().clone();
+    let keyed = Arc::clone(&guard.keyed);
     masks.extend(values);
     all_shorts.extend(shorts);
-    *guard =
-        Arc::new(MaskSet { masks: Arc::new(prepare_masks(&masks)), shorts: Arc::new(all_shorts) });
+    *guard = Arc::new(MaskSet {
+        masks: Arc::new(prepare_masks(&masks)),
+        shorts: Arc::new(all_shorts),
+        keyed,
+    });
 }
 
 /// Redact every known secret in `text`.
@@ -139,6 +163,9 @@ pub(crate) fn redact(text: &str) -> String {
     let mut out = shellflow_core::mask_line(text, &set.masks);
     for (key, value) in set.shorts.iter() {
         out = shellflow_core::mask_token(&out, value);
+        out = shellflow_core::mask_keyed(&out, key, value);
+    }
+    for (key, value) in set.keyed.iter() {
         out = shellflow_core::mask_keyed(&out, key, value);
     }
     out
@@ -325,13 +352,19 @@ impl Ui {
     /// `masks` holds the values at or above the masking threshold; `shorts`
     /// holds the below-threshold `(key, value)` pairs, which are redacted
     /// only where they stand alone as a token or under their own key (a
-    /// global substring replace would shred unrelated output).
+    /// global substring replace would shred unrelated output); `keyed` holds
+    /// below-threshold literal `@env` values, redacted only under their key.
     ///
     /// The set is normalized once (longest-first, de-duplicated) and installed
     /// in the process-wide registry, so every render site — including the
     /// free functions that have no `Ui` handle — redacts the same values.
-    pub(crate) fn set_secret_values(&mut self, masks: Vec<String>, shorts: Vec<(String, String)>) {
-        install_masks(masks, shorts);
+    pub(crate) fn set_secret_values(
+        &mut self,
+        masks: Vec<String>,
+        shorts: Vec<(String, String)>,
+        keyed: Vec<(String, String)>,
+    ) {
+        install_masks_full(masks, shorts, keyed);
         self.maskers.clear();
     }
 
@@ -358,7 +391,8 @@ impl Ui {
     /// pending fragment can never leak into the next step's preview.
     pub(crate) fn payload_preview(&self, title: &str, script: &str) {
         let set = mask_set().read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
-        let mut masker = SecretMasker::new(Arc::clone(&set.masks), Arc::clone(&set.shorts));
+        let mut masker = SecretMasker::new(Arc::clone(&set.masks), Arc::clone(&set.shorts))
+            .with_keyed(Arc::clone(&set.keyed));
 
         self.log_line(format!("  |--- {} ---", redact(title)).dimmed().to_string());
         for line in script.lines() {
@@ -432,7 +466,10 @@ impl Ui {
         let set = mask_set().read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         self.maskers
             .entry((host.to_string(), stream))
-            .or_insert_with(|| SecretMasker::new(Arc::clone(&set.masks), Arc::clone(&set.shorts)))
+            .or_insert_with(|| {
+                SecretMasker::new(Arc::clone(&set.masks), Arc::clone(&set.shorts))
+                    .with_keyed(Arc::clone(&set.keyed))
+            })
             .redact_line(line)
     }
 

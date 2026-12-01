@@ -17,19 +17,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
       - name: Install Rust nightly with components
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
         with:
+          toolchain: nightly
           components: rustfmt, clippy
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: just,cargo-sort,typos-cli,rumdl
 
@@ -58,15 +61,17 @@ jobs:
           fi
 
           echo "Cargo version: $CARGO_VERSION"
-          echo "Tag version: ${{ env.VERSION }}"
+          echo "Tag version: $VERSION"
 
-          if [ "$CARGO_VERSION" != "${{ env.VERSION }}" ]; then
-            echo "Error: Cargo.toml version ($CARGO_VERSION) does not match tag version (${{ env.VERSION }})"
+          # Use the shell variable, never an Actions expression: a tag name is
+          # untrusted input and expressions are expanded before bash parses.
+          if [ "$CARGO_VERSION" != "$VERSION" ]; then
+            echo "Error: Cargo.toml version ($CARGO_VERSION) does not match tag version ($VERSION)"
             exit 1
           fi
 
       - name: Generate Changelog
-        uses: orhun/git-cliff-action@v4
+        uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4
         id: git-cliff
         with:
           config: cliff.toml
@@ -77,10 +82,10 @@ jobs:
       - name: Delete existing release (idempotent re-runs)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release delete "v${{ env.VERSION }}" --yes || true
+        run: gh release delete "v$VERSION" --yes || true
 
       - name: Create Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           body: ${{ steps.git-cliff.outputs.content }}
           prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') }}

@@ -23,8 +23,8 @@ rust-version = "1.100"
 # the version req only documents the protocol line this build speaks. The
 # dependency is optional (`muxy` feature); the ssh transport covers every step
 # without it. Re-evaluate the pin on each muxy stable release.
-muxy-client = { git = "https://github.com/muxy-app/muxy", version = "2.0.0-beta-0", rev = "97b321b1af1c71393a343d70ddb75c4c30bd9df0" }
-muxy-protocol = { git = "https://github.com/muxy-app/muxy", version = "2.0.0-beta-0", rev = "97b321b1af1c71393a343d70ddb75c4c30bd9df0" }
+muxy-client = { git = "https://github.com/muxy-app/muxy", version = "2.0.0-beta-0", rev = "edcdd7920080a1dc57cecced4cbb508723e26aec" }
+muxy-protocol = { git = "https://github.com/muxy-app/muxy", version = "2.0.0-beta-0", rev = "edcdd7920080a1dc57cecced4cbb508723e26aec" }
 # Note: the same rev's `muxy-server` is *not* usable as a dev-dependency — it
 # pulls `muxy-terminal`, whose `libghostty-vt-sys` builds ghostty's VT with
 # `zig` and a network fetch. The transport tests therefore drive the real

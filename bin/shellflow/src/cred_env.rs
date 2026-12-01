@@ -21,13 +21,14 @@ use std::{
     env,
     ffi::OsStr,
     fs,
-    io::Write as _,
+    io::{IsTerminal as _, Write as _},
     os::unix::{ffi::OsStrExt as _, process::CommandExt as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
 use eyre::{Context, Result, bail, eyre};
+use sha2::{Digest as _, Sha256};
 
 use crate::{cli::CredEnvCmd, fsx::write_secret_file};
 
@@ -48,7 +49,7 @@ pub(crate) fn run(cmd: &CredEnvCmd) -> Result<()> {
         CredEnvCmd::Exec(args) => exec(&args.command),
         CredEnvCmd::Render(args) => render(&args.template, &args.output),
         CredEnvCmd::CredstoreInstall(args) => {
-            credstore_install(&args.service, args.store_dir.as_deref())
+            credstore_install(&args.service, args.store_dir.as_deref()).map(|_| ())
         }
     }
 }
@@ -193,6 +194,19 @@ pub(crate) fn render(template: &Path, output: &Path) -> Result<()> {
     write_secret_file(output, rendered.as_bytes())
 }
 
+/// Where `credstore_install` did the work.
+///
+/// The privileged path re-executes this binary under sudo. The elevated child
+/// seals the store in its own process; the parent must know that happened so
+/// it can continue with caller-side checks instead of sealing again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InstallPath {
+    /// The calling process had write access and sealed the store itself.
+    InPlace,
+    /// An elevated child sealed the store; the caller must not seal again.
+    Delegated,
+}
+
 /// Install the environment's credentials into a per-service host-key-bound
 /// store (`/etc/credstore.encrypted/<SVC>/<KEY>` by default).
 ///
@@ -216,7 +230,7 @@ pub(crate) fn render(template: &Path, output: &Path) -> Result<()> {
 ///
 /// Returns when a key is missing or empty in the environment, when its name
 /// is invalid, or when any `sudo`/`systemd-creds` invocation fails.
-pub(crate) fn credstore_install(service: &str, store_dir: Option<&Path>) -> Result<()> {
+pub(crate) fn credstore_install(service: &str, store_dir: Option<&Path>) -> Result<InstallPath> {
     if !is_valid_service_name(service) {
         // Service names become a directory component; keep them strict so `.`
         // (which resolves to the store root) or `a/b` can never cause the
@@ -239,9 +253,11 @@ pub(crate) fn credstore_install(service: &str, store_dir: Option<&Path>) -> Resu
     // Privilege boundary: the store is root-only. Instead of `sudo -E`
     // (which would leak the whole playbook environment into root), values
     // are piped to a re-executed self over stdin — never argv, never env.
-    ensure_elevation(service, store_dir, &keys)?;
-
-    seal_into_store(service, store_dir, &keys)
+    let path = ensure_elevation(service, store_dir, &keys)?;
+    if path == InstallPath::InPlace {
+        seal_into_store(service, store_dir, &keys)?;
+    }
+    Ok(path)
 }
 
 /// The file inside the credential store that records the fingerprint of the
@@ -251,6 +267,13 @@ pub(crate) fn credstore_install(service: &str, store_dir: Option<&Path>) -> Resu
 /// its fingerprint with it, so the next install re-seals instead of trusting
 /// a fingerprint that describes a store that no longer exists.
 const FINGERPRINT_FILE: &str = ".seal-fingerprint";
+
+/// Per-credential ciphertext digests recorded after a successful seal.
+///
+/// The fingerprint only describes the inputs; without this manifest a
+/// corrupted or swapped-back ciphertext keeps the same names and fingerprint
+/// and is never re-sealed.
+const MANIFEST_FILE: &str = ".seal-manifest";
 
 /// systemd's host key for `systemd-creds --with-key=host`. It is root-only and
 /// lives in `/var/lib`, not `/etc/systemd`: a store sealed with a *different*
@@ -270,10 +293,12 @@ const HOST_KEY_PATH: &str = "/var/lib/systemd/credential.secret";
 /// the fingerprint must never depend on a path the process cannot actually
 /// read, and tests can prove a rotated key invalidates it.
 fn seal_fingerprint(keys: &[String], host_key: &[u8]) -> Result<String> {
-    use sha2::{Digest, Sha256};
-
     let mut hasher = Sha256::new();
-    for key in keys {
+    // Sort first: a reordered `LT_SECRET_KEYS` list describes the same store
+    // and must not trigger an expensive re-seal.
+    let mut names: Vec<String> = keys.to_vec();
+    names.sort();
+    for key in &names {
         let value = std::env::var(key).unwrap_or_default();
         hasher.update(key.as_bytes());
         hasher.update(b"=");
@@ -282,11 +307,6 @@ fn seal_fingerprint(keys: &[String], host_key: &[u8]) -> Result<String> {
     }
     hasher.update(b"host-key:");
     hasher.update(Sha256::digest(host_key));
-    // The credentials the store is *supposed* to hold, sorted so the order
-    // does not matter. The store's actual contents are compared separately:
-    // a store that lost a file must be rebuilt, not trusted.
-    let mut names: Vec<String> = keys.to_vec();
-    names.sort();
     for name in names {
         hasher.update(name.as_bytes());
         hasher.update(b"\n");
@@ -310,11 +330,22 @@ fn store_is_current(store: &Path, keys: &[String], fingerprint: &str) -> bool {
     {
         return false;
     }
+    let manifest = match fs::read_to_string(store.join(MANIFEST_FILE)) {
+        Ok(manifest) => manifest,
+        Err(_) => return false,
+    };
+    let mut recorded: Vec<(String, String)> = Vec::new();
+    for line in manifest.lines() {
+        let Some((name, digest)) = line.split_once(' ') else {
+            return false;
+        };
+        recorded.push((name.to_string(), digest.to_string()));
+    }
     let mut names: Vec<String> = Vec::new();
     if let Ok(entries) = fs::read_dir(store) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name != FINGERPRINT_FILE {
+            if name != FINGERPRINT_FILE && name != MANIFEST_FILE {
                 names.push(name);
             }
         }
@@ -322,7 +353,34 @@ fn store_is_current(store: &Path, keys: &[String], fingerprint: &str) -> bool {
     names.sort();
     let mut expected: Vec<String> = keys.to_vec();
     expected.sort();
-    names == expected
+    if names != expected {
+        return false;
+    }
+    // A restored or damaged ciphertext keeps its name but not its bytes.
+    recorded.into_iter().all(|(name, digest)| {
+        fs::read(store.join(&name)).is_ok_and(|bytes| hex_digest(&bytes) == digest)
+    })
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in Sha256::digest(bytes) {
+        // Writing to a String cannot fail.
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Record the digests of the newly sealed ciphertexts.
+fn record_manifest(store: &Path, keys: &[String]) {
+    let mut out = String::new();
+    for key in keys {
+        if let Ok(bytes) = fs::read(store.join(key)) {
+            out.push_str(&format!("{key} {}\n", hex_digest(&bytes)));
+        }
+    }
+    let _ = crate::fsx::write_secret_file(&store.join(MANIFEST_FILE), out.as_bytes());
 }
 
 /// Record the fingerprint of the values now in the store.
@@ -414,11 +472,15 @@ fn seal_into_store(service: &str, store_dir: Option<&Path>, keys: &[String]) -> 
         discard_tree(&staging);
         if let Some(fingerprint) = &fingerprint {
             record_fingerprint(&store, fingerprint);
+            record_manifest(&store, keys);
         }
         return Ok(());
     }
 
-    let retired = store.with_extension("old");
+    let retired = store.with_file_name(format!(
+        "{}.old",
+        store.file_name().map_or_else(|| "store".into(), |n| n.to_string_lossy().into_owned())
+    ));
     discard_tree(&retired);
     let had_previous = store.exists();
     if had_previous && fs::rename(&store, &retired).is_err() {
@@ -442,6 +504,7 @@ fn seal_into_store(service: &str, store_dir: Option<&Path>, keys: &[String]) -> 
     discard_tree(&retired);
     if let Some(fingerprint) = &fingerprint {
         record_fingerprint(&store, fingerprint);
+        record_manifest(&store, keys);
     }
     Ok(())
 }
@@ -449,7 +512,8 @@ fn seal_into_store(service: &str, store_dir: Option<&Path>, keys: &[String]) -> 
 /// Exchange two directories atomically, if the platform supports it.
 ///
 /// Returns `false` when the exchange is unavailable or failed, in which case
-/// the caller falls back to the two-rename swap.
+/// the caller falls back to the two-rename swap. `nix::fcntl::renameat2` is
+/// only exposed for gnu targets; the shipped musl helper uses that fallback.
 fn exchange_dirs(a: &Path, b: &Path) -> bool {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -488,11 +552,17 @@ fn exchange_dirs(a: &Path, b: &Path) -> bool {
 /// elevation is actually needed. Playbooks call it WITHOUT sudo:
 /// `shellflow cred-env credstore-install <svc>` (no `sudo -E`, no `sudo`).
 /// A marker variable prevents re-exec loops if `sudo` fails to elevate.
-fn ensure_elevation(service: &str, store_dir: Option<&Path>, keys: &[String]) -> Result<()> {
+const ELEVATED_MARKER: &str = "SHELLFLOW_CREDSTORE_ELEVATED";
+
+fn ensure_elevation(
+    service: &str,
+    store_dir: Option<&Path>,
+    keys: &[String],
+) -> Result<InstallPath> {
     if nix::unistd::Uid::effective().is_root() {
-        return Ok(());
+        return Ok(InstallPath::InPlace);
     }
-    if env::var_os("SHELLFLOW_CREDSTORE_ELEVATED").is_some() {
+    if env::var_os(ELEVATED_MARKER).is_some() {
         bail!("cred-env credstore-install: elevation failed (still unprivileged)");
     }
     let store = store_dir.map_or_else(
@@ -513,7 +583,7 @@ fn ensure_elevation(service: &str, store_dir: Option<&Path>, keys: &[String]) ->
     match fs::create_dir_all(&store).and_then(|()| fs::write(&probe, b"")) {
         Ok(()) => {
             let _ = fs::remove_file(&probe);
-            return Ok(());
+            return Ok(InstallPath::InPlace);
         }
         Err(err) if err.kind() != std::io::ErrorKind::PermissionDenied => {
             return Err(err)
@@ -526,22 +596,28 @@ fn ensure_elevation(service: &str, store_dir: Option<&Path>, keys: &[String]) ->
         preserve.push(',');
         preserve.push_str(key);
     }
+    // `env_reset` drops variables not listed here, so the loop guard must be
+    // preserved explicitly or a sudoers rule that does not elevate to root
+    // would re-exec sudo forever.
+    preserve.push(',');
+    preserve.push_str(ELEVATED_MARKER);
     let exe = env::current_exe().wrap_err("cred-env: cannot locate own binary")?;
     let mut cmd = Command::new("sudo");
+    no_prompt(&mut cmd);
     cmd.arg(format!("--preserve-env={preserve}"));
     cmd.arg(exe).arg("cred-env").arg("credstore-install").arg(service);
     if let Some(dir) = store_dir {
         cmd.arg("--store-dir").arg(dir);
     }
-    cmd.env("SHELLFLOW_CREDSTORE_ELEVATED", "1");
-    // Values travel in the preserved environment (never argv); stdio
-    // inherits so `sudo` password prompts (if any) still work.
+    cmd.env(ELEVATED_MARKER, "1");
+    // Values travel in the preserved environment (never argv). A piped stdin
+    // is never handed to `sudo` as a password: `no_prompt` passes `-n` there.
     let status =
         cmd.status().wrap_err("cred-env credstore-install: cannot run `sudo` for elevation")?;
     if !status.success() {
         bail!("cred-env credstore-install: elevated install failed (status {status})");
     }
-    std::process::exit(0);
+    Ok(InstallPath::Delegated)
 }
 
 /// Seal every key in `keys` into `store`, one `systemd-creds encrypt` per key.
@@ -562,7 +638,9 @@ fn seal_all(keys: &[String], store: &Path) -> Result<()> {
         }
         let store_arg = store.to_string_lossy().into_owned();
         let path = format!("{store_arg}/{key}");
-        let mut child = Command::new("sudo")
+        let mut command = Command::new("sudo");
+        no_prompt(&mut command);
+        let mut child = command
             .args(["systemd-creds", "encrypt", "--with-key=host", "--name", key, "-", &path])
             .stdin(Stdio::piped())
             .spawn()
@@ -582,9 +660,23 @@ fn seal_all(keys: &[String], store: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Keep `sudo` from prompting when the caller has no terminal to answer on.
+///
+/// A playbook step, a unit's `ExecStartPre=`, and a piped bundle all run with
+/// a non-TTY stdin: a prompt there either hangs or consumes the pipe. An
+/// interactive operator keeps the prompt, so `credstore-install` still works
+/// on a host whose sudo is password-protected.
+fn no_prompt(cmd: &mut Command) {
+    if !std::io::stdin().is_terminal() {
+        cmd.arg("-n");
+    }
+}
+
 /// Run a command under `sudo` (the deploy user has NOPASSWD sudo).
 fn sudo(args: &[&str]) -> Result<()> {
-    let status = Command::new("sudo")
+    let mut cmd = Command::new("sudo");
+    no_prompt(&mut cmd);
+    let status = cmd
         .args(args)
         .status()
         .wrap_err_with(|| format!("cred-env: cannot run `sudo {}`", args.first().unwrap_or(&"")))?;
@@ -596,7 +688,10 @@ fn sudo(args: &[&str]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HOST_KEY_PATH, is_valid_service_name, is_valid_var_name, seal_fingerprint};
+    use super::{
+        HOST_KEY_PATH, fs, is_valid_service_name, is_valid_var_name, record_fingerprint,
+        record_manifest, seal_fingerprint, store_is_current,
+    };
 
     #[test]
     fn host_key_path_is_the_systemd_default() {
@@ -610,6 +705,23 @@ mod tests {
         let after = seal_fingerprint(&keys, b"host-key-b").unwrap();
         assert_ne!(before, after, "a rotated host key must force a re-seal");
         assert_eq!(before, seal_fingerprint(&keys, b"host-key-a").unwrap());
+    }
+
+    #[test]
+    fn a_swapped_back_ciphertext_is_not_a_cache_hit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = dir.path().join("svc");
+        fs::create_dir_all(&store).expect("store");
+        fs::write(store.join("KEY"), b"sealed-v2").expect("seal");
+        let keys = vec!["KEY".to_string()];
+        record_fingerprint(&store, "fingerprint");
+        record_manifest(&store, &keys);
+        assert!(store_is_current(&store, &keys, "fingerprint"));
+        fs::write(store.join("KEY"), b"sealed-v1").expect("old ciphertext");
+        assert!(
+            !store_is_current(&store, &keys, "fingerprint"),
+            "a restored old ciphertext must force a re-seal"
+        );
     }
 
     #[test]

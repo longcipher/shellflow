@@ -381,10 +381,11 @@ fn has_argv_secret(show: &str) -> bool {
 /// `KEY=<8+ chars>` for credential-ish key names. Names alone, hashes, and
 /// short flags never match.
 fn looks_like_leak(line: &str, _service: &str) -> bool {
-    let upper = line.to_uppercase();
     for key in ["PASSWORD=", "SECRET=", "_TOKEN=", "PRIVATE_KEY=", "API_KEY="] {
-        if let Some(pos) = upper.find(key) {
-            let after = &line[pos + key.len()..];
+        if let Some(pos) = find_ascii_case_insensitive(line, key) {
+            let Some(after) = line.get(pos + key.len()..) else {
+                continue;
+            };
             let value: String = after.chars().take_while(|c| !c.is_whitespace()).collect();
             if value.len() >= 12 && !value.contains("${") {
                 return true;
@@ -392,6 +393,21 @@ fn looks_like_leak(line: &str, _service: &str) -> bool {
         }
     }
     false
+}
+
+/// Find an ASCII needle without changing the byte offsets of `haystack`.
+///
+/// `to_uppercase()` can expand a character (for example `U+01F0` becomes
+/// `J` plus a combining caron), so an offset from the uppercased copy is not
+/// a valid offset into the original line. `char_indices()` walks only original
+/// boundaries, and the matched prefix is ASCII, so `pos + needle.len()` is a
+/// real boundary too.
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    haystack.char_indices().find_map(|(pos, _)| {
+        let end = pos.checked_add(needle.len())?;
+        let candidate = haystack.get(pos..end)?;
+        candidate.eq_ignore_ascii_case(needle).then_some(pos)
+    })
 }
 
 /// The notify / readiness findings for a unit.
@@ -718,6 +734,12 @@ mod tests {
         assert!(looks_like_leak("config: DATABASE_PASSWORD=supersecretvalue123", "x"));
         assert!(!looks_like_leak("credentials KEK loaded; nothing to see", "x"));
         assert!(!looks_like_leak("listening on 127.0.0.1:8080", "x"));
+    }
+
+    #[test]
+    fn a_unicode_uppercase_expansion_does_not_panic() {
+        assert!(!looks_like_leak("\u{1F0}PASSWORD=", "x"));
+        assert!(looks_like_leak("\u{1F0}PASSWORD=supersecretvalue123", "x"));
     }
 
     #[test]

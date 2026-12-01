@@ -215,7 +215,7 @@ mod tests {
         assert!(cmd.contains("--version"), "{cmd}");
         // …and falls back to the flag chain when no flag is declared.
         let noflag = build_command(&step(
-            "# @build https://github.com/x/y.git @api --ref r --build make \
+            "# @build https://github.com/x/y.git @api --ref r --allow-branch --build make \
              --artifacts app --install-dirs /opt/a",
         ));
         assert!(noflag.contains("--version -V -v -version version"), "{noflag}");
@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn build_values_are_quoted() {
         let cmd = build_command(&step(
-            "# @build https://github.com/x/y.git @api --ref 'r; evil' --build make \
+            "# @build https://github.com/x/y.git @api --ref 'r; evil' --allow-branch --build make \
              --artifacts a --install-dirs /opt/a",
         ));
         assert!(cmd.contains("'r; evil'"), "{cmd}");
@@ -316,6 +316,7 @@ mod tests {
             repo: "https://github.com/x/y.git".to_string(),
             workdir: Some("/home/u/src/x".to_string()),
             git_ref: "abc123".to_string(),
+            allow_branch: false,
             build_cmd: "make".to_string(),
             prep_cmd: None,
             artifacts: vec!["a".to_string()],
@@ -345,6 +346,7 @@ mod tests {
             target: shellflow_core::Target::new("api"),
             repo: "https://github.com/x/y.git".to_string(),
             git_ref: "r".to_string(),
+            allow_branch: true,
             build_cmd: "make".to_string(),
             prep_cmd: None,
             workdir: None,
@@ -397,6 +399,7 @@ mod tests {
             target: shellflow_core::Target::new("api"),
             repo: "https://github.com/x/y.git".to_string(),
             git_ref: "r".to_string(),
+            allow_branch: true,
             build_cmd: "make".to_string(),
             prep_cmd: Some("git submodule update --init --recursive".to_string()),
             workdir: None,

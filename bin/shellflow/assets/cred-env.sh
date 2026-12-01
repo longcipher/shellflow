@@ -134,8 +134,11 @@ cmd_render() {
         echo "cred-env: cannot create temp file" >&2
         exit 1
     }
+    # Expand the path *now*: `tmp` is a function local, so a trap that defers
+    # the expansion to exit time would see it unset after `set -e` unwound the
+    # function (and, with `set -u`, fail before removing the plaintext file).
     # shellcheck disable=SC2064
-    trap "rm -f '${tmp//\'/\'\\\'\'}'" EXIT
+    trap "rm -f $(printf '%q' "${tmp}")" EXIT
     chmod 0600 "${tmp}"
     # Preserve a missing trailing newline: `tail -c1` + command substitution
     # yields empty when the last byte is `\n` (stripped), non-empty otherwise.

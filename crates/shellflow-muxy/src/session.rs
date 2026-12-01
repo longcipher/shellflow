@@ -202,6 +202,7 @@ pub fn run_step(
         size,
         env_map,
         None,
+        None,
     ) {
         Ok(info) => info,
         Err(err) => {

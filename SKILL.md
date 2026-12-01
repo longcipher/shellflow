@@ -65,7 +65,7 @@ lines belong to the current block.
 |---|---|---|
 | `@server` | `# @server <name> <ssh-spec>` | Alias a host; `<ssh-spec>` = `[user@]host[:port]` or a `~/.ssh/config` host alias |
 | `@group` | `# @group <name> <member>[,<member>…]` | Alias a group of servers |
-| `@env` | `# @env <KEY>` / `# @env <KEY>=<value>` | Inject env into later blocks (remote blocks and every runner step); a bare `@env KEY` reads shellflow's own environment, skipped while unset; literal values are masked in output |
+| `@env` | `# @env <KEY>` / `# @env <KEY>=<value>` | Inject env into later blocks (remote blocks and every runner step); a bare `@env KEY` reads shellflow's own environment, skipped while unset; literal values are masked in output, and values below the masking threshold are redacted only in the `KEY=value` form |
 | `@secrets` | `# @secrets <file.env.age> [--identity <PATH>]` | Decrypt an age-encrypted env file at run time; inject every key into the block environment, export the space-separated key list as `LT_SECRET_KEYS`, and mask all values. Identity precedence: the directive's `--identity`, then run-wide `-i`, then `$SHELLFLOW_AGE_IDENTITY`, then `~/.config/age/keys.txt`. Resolution is a hard error without a usable identity |
 | `@local` | `# @local` | Following lines run locally (default) |
 | `@remote` | `# @remote <target>` | Following lines stream to the target (alias, group, raw spec) |
@@ -78,7 +78,7 @@ lines belong to the current block.
 | `@assert` | `# @assert <unit> [@<target>] [<state>]` | Assert the unit's `ActiveState` (default `active`); the target is inherited from the previous step |
 | `@assert_health` | `# @assert_health <url> [@<target>] [--expect CODES] [--method M] [--body D] [--header H]` | Assert the URL answers with an accepted status (any 2xx/3xx by default). The probe **waits** (up to the step's timeout) |
 | `@assert_port` | `# @assert_port <port>[,<port>…] [@<target>] [--udp]` | Assert the ports are listening, waiting up to the step's timeout |
-| `@assert_port_free` | `# @assert_port_free <port>[,<port>…] [@<target>]` | Assert the ports have no listener. A conflict names the occupant: the listening process, `nft` DNAT rules, and container publish mappings |
+| `@assert_port_free` | `# @assert_port_free <port>[,<port>…] [@<target>]` | Assert the ports have no listener. Requires `ss` and `grep` on the target; a target without them fails the assertion rather than reporting a free port. A conflict names the occupant: the listening process, `nft` DNAT rules, and container publish mappings |
 | `@assert_enabled` | `# @assert_enabled <unit> <enabled\|disabled\|static\|masked> [@<target>]` | Assert the unit's boot state (`systemctl is-enabled`). Declares the expected state next to the unit so enablement drift fails the deploy |
 | `@assert_rendered` | `# @assert_rendered <path> [@<target>]` | Assert the file exists and holds no unexpanded `${…}` placeholder |
 | `@assert_no_leak` | `# @assert_no_leak <unit> [@<target>] [--lines N]` | Assert no credential **value** of the unit's store appears in its journal, command line, or environment. Value-based: the helper decrypts the store and compares |
@@ -91,8 +91,8 @@ lines belong to the current block.
 | `@credstore` | `# @credstore <service> @<target> [--require KEY,…]` | Seal the credential store and check it against the unit's declared keys |
 | `@service` | `# @service <unit> @<target> [--enable] [--restart] [--reload] [--wait] [--verify] [--force-start]` | Drive the unit's lifecycle. `--restart` restarts a unit that was **running** and leaves a stopped unit alone |
 | `@unit_inventory` | `# @unit_inventory [@<target>]` | List the units installed on the target. A report, not a gate |
-| `@release` | `# @release <owner/repo> @<target> --installed-cmd CMD --asset PATTERN --to DIR [--base-url URL]` | Track a GitHub release: resolve the newest tag, download the matching asset only on drift, install atomically. `{tag}` = `v`-prefixed tag, `{version}` = tag without `v`. A bare-binary `CMD` is probed with the version-flag chain. `--base-url` overrides the download host for vendor CDNs |
-| `@build` | `# @build <repo-url> @<target> --ref REF --build CMD --artifacts A… --install-dirs D… [--prep CMD] [--workdir DIR] [--units U…] [--version-flag F] [--min-free-gb N]` | Build a pinned ref from source on the target: fetch, build natively, probe the fresh binary, back up, install atomically, restart only running units, roll back on restart failure. Artifacts support `path=name` renames. `--workdir` builds inside an existing checkout instead of a fresh clone (for workspaces with cross-repo path deps); no `--force` there |
+| `@release` | `# @release <owner/repo> @<target> --installed-cmd CMD --asset PATTERN --to DIR [--base-url URL] [--sha256 HEX]` | Track a GitHub release: resolve the newest tag, download the matching asset only on drift, install atomically. `{tag}` = `v`-prefixed tag, `{version}` = tag without `v`. A bare-binary `CMD` is probed with the version-flag chain. `--base-url` overrides the download host for vendor CDNs and must be `https`. `--sha256` verifies the downloaded asset before extraction |
+| `@build` | `# @build <repo-url> @<target> --ref REF --build CMD --artifacts A… --install-dirs D… [--prep CMD] [--workdir DIR] [--units U…] [--version-flag F] [--min-free-gb N] [--allow-branch]` | Build a pinned ref from source on the target: fetch, build natively, probe the fresh binary, back up, install atomically, restart only running units, roll back on restart failure. `REF` must be a 4–40 character commit id; a branch or tag requires `--allow-branch` because it can move. Artifacts support `path=name` renames. `--workdir` builds inside an existing checkout instead of a fresh clone (for workspaces with cross-repo path deps); no `--force` there |
 | `@toolchain` | `# @toolchain <tool,…> @<target>` | Update language toolchains (`os`, `aur`, `rustup`, `cargo`, `go`, `npm`, `pipx`, `uv`, `foundry`, `proto`, `gh`). Per-tool quirks (no-sudo AUR, `uv --all`, anvil-aware foundry) are owned by the runner |
 | `@image` | `# @image <image…> @<target> [--prune]` | Pull container images, compare digests, report MOVED/SAME/FAIL. Runtime auto-detected (podman, then docker) |
 
@@ -166,7 +166,8 @@ cat "${WORKDIR}/marker.txt"
 - Prefer read-only commands (`uname`, `df`, `date`) or `/tmp`-confined
   changes unless the user explicitly requests system mutation.
 - Literal `@env KEY=value` values are redacted (`***`) in previews, traces,
-  and `--log-file`; use the `@env KEY` passthrough form for values already in
+  and `--log-file`; below the masking threshold they are redacted only in the
+  `KEY=value` form. Use the `@env KEY` passthrough form for values already in
   the environment.
 - A hanging host is bounded by `--timeout SECS` / `@timeout SECS` (guards
   included). Ctrl-C/SIGTERM kills in-flight children (no orphans) and exits
@@ -221,7 +222,9 @@ OPTIONS:
   -l, --log-file <PATH>       Append streamed lines (run path only)
       --no-color              Disable ANSI colors
   -i, --identity <PATH>       Age identity for @secrets decryption
-      --mask-min-len <N>      Minimum value length to mask for @secrets
+      --mask-min-len <N>      Minimum value length to mask globally for @secrets
+                              and literal @env values; shorter values use the
+                              narrow/keyed rules
       --allow-unfiltered-copy Accept the scp fallback dropping --delete/--exclude
       --local                 Run remote blocks/copies locally (debugging)
   -h, --help                  Print help
@@ -236,6 +239,12 @@ shellflow keys public [-i PATH]           print the age1... public key
 shellflow secret encrypt -r age1... [-o OUT] [FILE]
 shellflow secret decrypt [-i PATH] [-o OUT] [FILE]
 shellflow secret edit [-i PATH] -r age1... FILE    decrypt -> $EDITOR -> re-encrypt
+shellflow secret reencrypt [-i OLD] [--check-identity NEW] -r age1... [DIR]
+                                           re-encrypt a tree; skips files the
+                                           new key already opens and verifies
+                                           each rewrite when --check-identity
+                                           is given
+shellflow secret set [-i PATH] -r age1... FILE KEY  set one value read from stdin
 shellflow secret creds [-i PATH] [--store-dir PATH] FILE   print ImportCredential=KEY lines
                                             (--store-dir prints per-service
                                              LoadCredentialEncrypted=KEY:PATH lines)
@@ -592,7 +601,8 @@ For quick prototyping or when the identity file is not yet set up, use
 # @server web1    web1
 # @group  all      web1
 
-# Literal values are masked (***) in all output
+# Literal values are masked (***) in output; below the masking threshold
+# they are redacted in the KEY=value form
 # @env DEMO_API_KEY=demo-api-key-not-real
 # @env DEMO_API_SECRET=demo-api-secret-not-real
 
