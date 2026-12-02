@@ -123,10 +123,14 @@ impl SshSpec {
         Ok(Self { user, host, port })
     }
 
-    /// The `user@host` destination as passed to `rsync`.
+    /// The `user@host` destination as passed to `rsync` / `scp` / an
+    /// `ssh://` URI.
     ///
-    /// An IPv6 host is rendered back in brackets, which is the only form
-    /// `rsync` and `ssh` accept for a literal address.
+    /// An IPv6 host is rendered back in brackets, which is the form those
+    /// tools require for a literal address. The plain `ssh [user@]hostname`
+    /// argument is **not** one of them: OpenSSH treats the brackets as part of
+    /// the name and fails to resolve it, so [`Self::to_ssh_args`] uses
+    /// [`Self::ssh_dest`] instead.
     #[must_use]
     pub fn dest(&self) -> String {
         let host =
@@ -134,6 +138,18 @@ impl SshSpec {
         match &self.user {
             Some(user) => format!("{user}@{host}"),
             None => host,
+        }
+    }
+
+    /// The `user@host` destination for the plain `ssh` argv form.
+    ///
+    /// `ssh -p 2222 deploy@2001:db8::1` is the accepted spelling; the
+    /// bracketed form is only for a transfer target or an `ssh://` URI.
+    #[must_use]
+    pub fn ssh_dest(&self) -> String {
+        match &self.user {
+            Some(user) => format!("{user}@{}", self.host),
+            None => self.host.clone(),
         }
     }
 
@@ -145,7 +161,7 @@ impl SshSpec {
             args.push("-p".to_string());
             args.push(port.to_string());
         }
-        args.push(self.dest());
+        args.push(self.ssh_dest());
         args
     }
 }
@@ -250,12 +266,16 @@ mod tests {
         assert_eq!(spec.host, "2001:db8::1");
         assert_eq!(spec.port, Some(2222));
         assert_eq!(spec.dest(), "deploy@[2001:db8::1]");
-        assert_eq!(spec.to_ssh_args(), vec!["-p", "2222", "deploy@[2001:db8::1]"]);
+        assert_eq!(spec.ssh_dest(), "deploy@2001:db8::1");
+        // The plain `ssh hostname` argument does not accept brackets; only a
+        // transfer destination does.
+        assert_eq!(spec.to_ssh_args(), vec!["-p", "2222", "deploy@2001:db8::1"]);
 
         let no_port = parse("[::1]")?;
         assert_eq!(no_port.host, "::1");
         assert_eq!(no_port.port, None);
         assert_eq!(no_port.dest(), "[::1]");
+        assert_eq!(no_port.to_ssh_args(), vec!["::1"]);
         Ok(())
     }
 

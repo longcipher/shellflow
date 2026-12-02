@@ -223,7 +223,7 @@ pub(crate) async fn capture_exports(
         state.vars.insert(name.to_string(), value.clone());
     }
     drop(state);
-    ui.lock().await.extend_secret_values(masks, shorts);
+    ui.lock().await.extend_secret_values(masks, shorts, mask_min_len);
     Ok(())
 }
 

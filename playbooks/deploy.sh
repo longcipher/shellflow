@@ -18,6 +18,9 @@
 # @server api      api
 # @group  all      web1,api
 
+# The staging directory lives on the target and is removed when the run ends.
+# @workdir
+
 # === Shared env for the whole playbook ===
 # A literal @env value is treated as a secret and masked in output (design
 # §9). Use the passthrough form to inherit from shellflow's environment; a
@@ -31,12 +34,10 @@
 set -eu
 STAMP="sf-$(date +%s)"
 echo "local stamp: ${STAMP}"
-WORKDIR="/tmp/${STAMP}"
-echo "workdir: ${WORKDIR}"
-mkdir -p "${WORKDIR}"
+echo "remote workdir: ${WORKDIR}"
 
-# === Capture STAMP + WORKDIR into run state ===
-# @export STAMP,WORKDIR
+# === Capture STAMP into run state; WORKDIR comes from @workdir ===
+# @export STAMP
 
 # === 2. Copy: ship a marker file to both hosts via rsync delta ===
 # @name ship-marker

@@ -498,7 +498,14 @@ fn handle_frame(
     // pipeline into data loss.
     let _ = client.ack(channel, seq);
     let rows: Vec<String> = (0..state.grid.rows.len()).map(|i| state.grid.row_text(i)).collect();
-    let push = state.asm.push(&Screen { rows, reset: frame.reset, history_total: after });
+    let cursor_at_bottom = !state.grid.rows.is_empty() &&
+        usize::from(state.grid.cursor.row) + 1 >= state.grid.rows.len();
+    let push = state.asm.push(&Screen {
+        rows,
+        reset: frame.reset,
+        history_total: after,
+        cursor_at_bottom,
+    });
     forward_push(client, shutdown, channel, &mut state, push, after);
     // The step may have unregistered while `forward_push` blocked on a full
     // queue: re-inserting unconditionally would resurrect a channel whose
@@ -585,10 +592,20 @@ fn forward_push(
         // through `next`. Every page carries its own `total_rows`, so rows
         // that arrived after our frame can be skipped by alignment instead
         // of being emitted early (and duplicated when they later scroll off).
+        let want_start = history_after.saturating_sub(push.missing);
         let mut before = muxy_protocol::HistoryCursor(0);
         let mut pages: Vec<muxy_protocol::HistoryPage> = Vec::new();
         let mut fetched_total: u64 = 0;
-        while fetched_total < push.missing {
+        // The newest page's absolute end. Older pages shift the earliest
+        // fetched index down; the loop must reach `want_start`, not merely
+        // fetch `missing` rows: a burst that arrived after the frame makes the
+        // newest page alone larger than the gap, and stopping there filtered
+        // every wanted row out and reported a false budget loss.
+        let mut anchor: Option<u64> = None;
+        loop {
+            if pages.len() >= 64 {
+                break;
+            }
             let page = match client.history_page(channel, before, 200) {
                 Ok(page) => page,
                 Err(_) => break,
@@ -596,20 +613,24 @@ fn forward_push(
             if page.rows.is_empty() {
                 break;
             }
+            if anchor.is_none() {
+                anchor = Some(page.total_rows);
+            }
             fetched_total = fetched_total.saturating_add(page.rows.len() as u64);
             let next = page.next;
             pages.push(page);
+            let earliest = anchor.unwrap_or(history_after).saturating_sub(fetched_total);
+            if earliest <= want_start {
+                break;
+            }
             match next {
                 Some(next) => before = next,
                 None => break,
             }
-            if pages.len() > 64 {
-                break;
-            }
         }
         // Oldest first, with absolute history indices anchored at the newest
         // page's `total_rows`.
-        let anchor = pages.first().map_or(history_after, |page| page.total_rows);
+        let anchor = anchor.unwrap_or(history_after);
         let mut all: Vec<String> = Vec::new();
         for page in pages.iter().rev() {
             for row in &page.rows {
@@ -617,7 +638,6 @@ fn forward_push(
             }
         }
         let first_index = anchor.saturating_sub(all.len() as u64);
-        let want_start = history_after.saturating_sub(push.missing);
         let mut gap: Vec<String> = Vec::new();
         for (offset, text) in all.into_iter().enumerate() {
             let index = first_index.saturating_add(offset as u64);
@@ -1009,7 +1029,7 @@ mod tests {
                 .collect(),
             cursor: muxy_protocol::Cursor {
                 shape: muxy_protocol::CursorShape::default(),
-                row: 0,
+                row: u16::try_from(rows.len().saturating_sub(1)).unwrap_or(0),
                 col: 0,
                 visible: false,
             },
@@ -1134,11 +1154,13 @@ mod tests {
             rows: vec!["@@shellflow:begin:r/s@@".to_string()],
             reset: false,
             history_total: 0,
+            cursor_at_bottom: true,
         };
         let short = Screen {
             rows: vec!["@@shellflow:begin:r/s@@".to_string(), "one".to_string(), "two".to_string()],
             reset: false,
             history_total: 0,
+            cursor_at_bottom: true,
         };
         let _ = asm.push(&marker);
         let _ = asm.push(&short);

@@ -3,7 +3,7 @@
 
 use std::{
     fs,
-    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt},
+    os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt},
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -24,6 +24,14 @@ pub const IDENTITY_ENV: &str = "SHELLFLOW_AGE_IDENTITY";
 /// `keys`, `template`, `deploy`) without threading a flag through each of
 /// them.
 pub const ALLOW_UNSAFE_IDENTITY_ENV: &str = "SHELLFLOW_ALLOW_UNSAFE_IDENTITY";
+
+/// Upper bound on an identity file this loader will read.
+///
+/// An identity file holds a handful of 74-byte `AGE-SECRET-KEY-1…` lines; a
+/// binary, a core dump, or a `/dev/zero` symlink is not an identity. Bounding
+/// the read keeps a sticky-bit or device path from turning `deploy` into an
+/// out-of-memory failure.
+const MAX_IDENTITY_BYTES: u64 = 1024 * 1024;
 
 /// Whether the operator explicitly accepted a laxly-permissioned identity.
 ///
@@ -185,19 +193,37 @@ pub fn load_x25519_identities(path: &Path) -> Result<Vec<age::x25519::Identity>,
     // window: without it a symlink planted at the identity path (or at
     // `$SHELLFLOW_AGE_IDENTITY`) is followed, and the descriptor that passes
     // the mode check is the link target's, not the operator's file.
-    let mut file =
-        fs::OpenOptions::new().read(true).custom_flags(nix::libc::O_NOFOLLOW).open(path).map_err(
-            |err| match err.kind() {
-                std::io::ErrorKind::NotFound => {
-                    SecretsError::MissingIdentity(path.display().to_string())
-                }
-                _ => SecretsError::ReadIdentity { path: path.display().to_string(), source: err },
-            },
-        )?;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        // `O_NONBLOCK` keeps a FIFO planted at the identity path from blocking
+        // the process before the regular-file check below can reject it.
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => {
+                SecretsError::MissingIdentity(path.display().to_string())
+            }
+            _ => SecretsError::ReadIdentity { path: path.display().to_string(), source: err },
+        })?;
     let metadata = file.metadata().map_err(|source| SecretsError::ReadIdentity {
         path: path.display().to_string(),
         source,
     })?;
+    if !metadata.is_file() {
+        return Err(SecretsError::InvalidIdentity {
+            path: path.display().to_string(),
+            reason: "not a regular file".to_string(),
+        });
+    }
+    if metadata.len() > MAX_IDENTITY_BYTES {
+        return Err(SecretsError::InvalidIdentity {
+            path: path.display().to_string(),
+            reason: format!(
+                "file is larger than the {MAX_IDENTITY_BYTES}-byte identity limit ({} bytes)",
+                metadata.len()
+            ),
+        });
+    }
     let mode = metadata.permissions().mode() & 0o777;
     let owner = metadata.uid();
     let euid = nix::unistd::geteuid().as_raw();
@@ -212,11 +238,20 @@ pub fn load_x25519_identities(path: &Path) -> Result<Vec<age::x25519::Identity>,
 
     // The identity file holds the master key for every sealed env file the
     // operator owns: the buffer is scrubbed when it is dropped, like every
-    // other secret in this crate.
-    let mut content = Zeroizing::new(String::new());
-    std::io::Read::read_to_string(&mut file, &mut content).map_err(|source| {
+    // other secret in this crate. Allocate the exact size up front so a large
+    // key file does not leave a trail of un-zeroed reallocations in the heap,
+    // and cap the read so the promise stays true for a file that grows.
+    let mut content = Zeroizing::new(String::with_capacity(metadata.len() as usize));
+    let mut limited = std::io::Read::take(&mut file, MAX_IDENTITY_BYTES + 1);
+    std::io::Read::read_to_string(&mut limited, &mut content).map_err(|source| {
         SecretsError::ReadIdentity { path: path.display().to_string(), source }
     })?;
+    if content.len() as u64 > MAX_IDENTITY_BYTES {
+        return Err(SecretsError::InvalidIdentity {
+            path: path.display().to_string(),
+            reason: format!("file is larger than the {MAX_IDENTITY_BYTES}-byte identity limit"),
+        });
+    }
 
     let mut identities = Vec::new();
     for line in content.lines().map(str::trim).filter(|l| l.starts_with("AGE-SECRET-KEY-")) {
@@ -248,36 +283,15 @@ pub fn generate_identity(path: &Path) -> Result<age::x25519::Identity, SecretsEr
     let identity = age::x25519::Identity::generate();
 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        // Collect the ancestors that do not exist yet, so only directories
-        // this call creates are tightened. Tightening a pre-existing
-        // directory (e.g. `/tmp`, `$HOME`, or a shared `~/.config`) would
-        // surprise its owner and can break the system.
-        let mut missing: Vec<&Path> = Vec::new();
-        let mut cursor = Some(parent);
-        while let Some(dir) = cursor {
-            if dir.as_os_str().is_empty() || dir.exists() {
-                break;
-            }
-            missing.push(dir);
-            cursor = dir.parent();
-        }
-        fs::create_dir_all(parent).map_err(|source| SecretsError::WriteFile {
-            path: parent.display().to_string(),
-            source,
+        // Create only the missing ancestors, at `0700` from birth: creating
+        // them with the process umask and tightening them afterwards leaves a
+        // window in which another local user can traverse the directory that
+        // is about to hold the master key. `DirBuilder::recursive` leaves
+        // existing ancestors alone, so a shared `~/.config` or `/tmp` is not
+        // retightened under its owner.
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(|source| {
+            SecretsError::WriteFile { path: parent.display().to_string(), source }
         })?;
-        // The key file is 0600, but a world-readable directory still leaks
-        // which identities exist and lets another user pre-plant a file name.
-        // `create_dir_all` uses the umask, so the mode of newly created
-        // directories is set explicitly.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            for dir in missing {
-                fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
-                    SecretsError::WriteFile { path: dir.display().to_string(), source }
-                })?;
-            }
-        }
     }
 
     // The key is staged in a sibling temp file and then linked into place:
@@ -486,6 +500,22 @@ mod tests {
                 "`{value}` must not enable the unsafe-identity override"
             );
         }
+    }
+
+    #[test]
+    fn a_non_regular_identity_path_is_refused() {
+        // A directory (like a FIFO or a device) is not an identity file. The
+        // loader checks the descriptor's metadata, not the path, so an
+        // O_NOFOLLOW symlink race cannot swap in a non-file after the check.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let err = match load_x25519_identity(dir.path()) {
+            Err(err) => err,
+            Ok(_) => panic!("a directory must be refused"),
+        };
+        let SecretsError::InvalidIdentity { reason, .. } = &err else {
+            panic!("expected an invalid-identity error, got {err:?}");
+        };
+        assert!(reason.contains("regular file"), "reason: {reason}");
     }
 
     #[test]

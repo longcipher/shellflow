@@ -77,6 +77,8 @@ pub(super) struct TargetCommand<'a> {
     pub label: &'a str,
     /// The resolved secrets, injected into the command's environment.
     pub secrets: &'a Arc<crate::secrets::ResolvedSecrets>,
+    /// The 1-based plan index: selects the `@secrets` layers in effect.
+    pub step_no: usize,
     /// The probed remote environments (the shell, the login PATH).
     pub shell_cache: &'a crate::executor::ShellCache,
     /// Which step class this command is (drives the transport policy).
@@ -110,6 +112,7 @@ pub(super) async fn run_target_command(
         cancel,
         label,
         secrets,
+        step_no,
         shell_cache,
         step_class,
         native,
@@ -147,7 +150,7 @@ pub(super) async fn run_target_command(
             // a remote block. A credential that never reaches the command
             // cannot be sealed into the store.
             let mut payload_env = env;
-            secrets.overlay(&mut payload_env, &host.alias);
+            secrets.overlay(&mut payload_env, &host.alias, step_no);
             #[cfg(feature = "muxy")]
             {
                 let muxy_env = crate::executor::remote::with_login_path(
@@ -160,7 +163,7 @@ pub(super) async fn run_target_command(
                     class: step_class,
                     command: command.clone(),
                     env: muxy_env,
-                    has_secrets: secrets.has_for_host(&host.alias),
+                    has_secrets: secrets.has_for_host(&host.alias, step_no),
                     probe_muxy: remote_env.has_muxy,
                     timeout: Some(budget.as_secs() + 30),
                     config,

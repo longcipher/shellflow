@@ -1,6 +1,7 @@
 # ShellFlow over Muxy: a native protocol transport
 
-> Status: proposal (not implemented).
+> Status: implemented as the optional `muxy` feature (`--transport muxy`);
+> `ssh` remains the default and the fallback.
 > Date: 2026-10-25.
 > Scope: run long-lived remote blocks through a `muxy-server` on the target, using
 > the muxy wire protocol directly (real frame streaming, one connection per host,
@@ -289,27 +290,33 @@ that scrolled off the top can never change again.
 State per channel:
 
 ```rust
-struct Assembler {
-    prev: Vec<String>,   // rendered text of the last screen
-    armed: bool,         // the begin marker was seen
-    emitted: u64,        // rows handed to the UI (global, from history_total)
-    pending: String,     // the cursor line, not yet emitted
+struct LineAssembler {
+    prev: Vec<String>,          // rendered text of the last screen
+    armed: bool,                // the begin marker was seen
+    marker: String,             // the per-step begin marker
+    history_total: u64,         // the server's scrollback count
+    skip_top: usize,            // bootstrap/marker rows not yet emitted
+    prev_cursor_at_bottom: bool,// can this frame's newline scroll?
 }
 ```
 
 For each frame:
 
 1. `grid.apply(frame)`; render `cur[i] = grid.row_text(i)` for every row.
-2. Find the largest `k` such that `prev[prev.len()-k..] == cur[..k]` — how much of
-   the old screen is still the top of the new one. `shift = prev.len() - k` is
-   the number of rows that left the top.
-3. If `shift > 0`: emit `prev[..shift]` as complete lines (they can no longer
-   change), oldest first. This is the whole trick: no diffing of the *current*
-   screen, no re-reading the grid for history.
-4. The cursor row is `pending`; on `\r` rewrites keep only the text after the
-   last `\r` (a progress bar collapses to its final value, exactly like
-   `muxy session read-screen`).
-5. On `SessionEnded`: emit `pending` if non-empty, then the outcome.
+2. Find `shift`: the largest `k` such that `prev[prev.len()-k..] == cur[..k]`,
+   then `shift = prev.len() - k`. A frame whose previous cursor was above the
+   last row cannot have scrolled, so `shift = 0` there; on a full screen, an
+   in-place rewrite with an unchanged top row and no overlap is not a scroll
+   either.
+3. If `shift > 0`: emit `prev[emit_from..shift]` as complete lines (they can no
+   longer change), oldest first. `emit_from` skips the bootstrap echo and the
+   begin marker, and rows after a marker that leaves in this frame are real
+   output.
+4. The cursor row is not emitted until it scrolls off or the session ends; on
+   `\r` rewrites keep only the text after the last `\r` (a progress bar
+   collapses to its final value, exactly like `muxy session read-screen`).
+5. On `SessionEnded`: emit the rows still on screen (past the marker), then the
+   outcome.
 
 The begin marker (`@@shellflow:begin:<run>/<step>@@`, printed by the payload on
 its first line) arms the assembler and is dropped, so the echoed bootstrap, the
@@ -323,9 +330,11 @@ scrollback row count, `Terminal::history_rows()`) grows as rows leave the screen
 so its delta reveals the deficit:
 
 ```
-produced = history_total_after - history_total_before + shift
-if produced > shift: fetch HistoryPage(before=0, max_rows=200) until the missing
-                     rows are covered, emit them, then emit prev[..shift]
+want_start = history_total_after - missing, where
+missing    = (history_total_after - history_total_before) - shift, floored at 0
+if missing > 0: fetch HistoryPage(before=0, max_rows=200) and keep following
+                `next` until the earliest fetched absolute index reaches
+                want_start, then emit the rows in [want_start, history_total_after)
 ```
 
 The page's `Row.index` and `total_rows` give the coordinate, so the fill is exact
@@ -734,9 +743,11 @@ the audit log and is masked like everything else.
   app, the same way an agent's terminal is. That is a feature (watch/kill from
   anywhere), and it means a deploy's output is readable by anyone who can read
   that user's muxy profile on the target.
-- **Retention.** muxy keeps ended sessions for 7 days. Successful steps that used
-  `@secrets` are discarded immediately; failed ones are kept for debugging, and
-  the run says so once at `-v`.
+- **Retention.** muxy keeps ended sessions for 7 days. A step that used
+  `@secrets` is discarded as soon as its session ends, whether it succeeded or
+  failed; a session that is still running when the connection drops is not
+  deleted underneath the remote process and remains subject to the server's
+  retention window.
 - **`loginctl enable-linger`.** A session survives an `ssh` disconnect without it;
   surviving a full logout needs it. The playbook-style guidance belongs in
   `SKILL.md`, not in this document.

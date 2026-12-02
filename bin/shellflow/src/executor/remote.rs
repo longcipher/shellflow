@@ -68,6 +68,9 @@ pub(crate) struct RemoteStepCtx<'a> {
     pub(crate) secrets: &'a Arc<ResolvedSecrets>,
     pub(crate) log_file: &'a LogFile,
     pub(crate) cancel: &'a Cancel,
+    /// The 1-based plan index: selects the `@secrets` layers in effect and
+    /// names the muxy payload file.
+    pub(crate) step_no: usize,
     /// Per-run native-transport state (also the 1-based plan index that names
     /// the muxy payload file).
     pub(crate) native: &'a Native,
@@ -102,6 +105,8 @@ struct RunSetup {
     mask_min_len: usize,
     semaphore: Option<Arc<Semaphore>>,
     resolved: Arc<ResolvedSecrets>,
+    /// Number of `@secrets` layers already applied to run state.
+    secret_layer_cursor: std::sync::Mutex<usize>,
     restrict: Vec<String>,
     selected: Vec<(usize, shellflow_core::Step)>,
     total: usize,
@@ -347,6 +352,7 @@ async fn setup_run(
     } else {
         match crate::secrets::resolve_secrets(
             plan.secrets(),
+            plan.secret_steps(),
             &host_aliases,
             flags.identity.as_deref(),
             run.mask_min_len(),
@@ -360,12 +366,11 @@ async fn setup_run(
     };
 
     secrets.extend(resolved.masks().iter().cloned());
-    {
-        let mut state = run_state.lock().await;
-        for (key, value) in resolved.shared_env() {
-            state.vars.insert(key.clone(), value.clone());
-        }
-    }
+    // Shared pairs are applied to run state **per step** (see
+    // `run_single_step`): a local build step written above `@secrets` must not
+    // see the values, even though they are decrypted once up front. Masking
+    // stays global so an earlier step cannot print a value in the clear.
+
     // Surface the exemption instead of staying silent: name the affected KEYS
     // only, never the values.
     if !resolved.shorts().is_empty() {
@@ -380,7 +385,7 @@ async fn setup_run(
             &log_file,
         );
     }
-    ui.lock().await.set_secret_values(secrets, resolved.shorts().to_vec(), keyed);
+    ui.lock().await.set_secret_values(secrets, resolved.shorts().to_vec(), keyed, min_len);
 
     if flags.local && resolved.has_per_host() && host_aliases.len() > 1 {
         // Hard run-configuration failure, same rationale as above.
@@ -439,6 +444,7 @@ async fn setup_run(
         mask_min_len: run.mask_min_len(),
         semaphore,
         resolved,
+        secret_layer_cursor: std::sync::Mutex::new(0),
         restrict,
         selected,
         total,
@@ -504,6 +510,7 @@ async fn run_target_step(
         log_file: &setup.log_file,
         cancel: &setup.cancel,
         secrets: &setup.resolved,
+        step_no,
         shell_cache: &setup.shell_cache,
         label: &label,
         step_class: class,
@@ -523,6 +530,16 @@ async fn run_single_step(
     // `@timeout` overrides the run-wide default: a long build or health
     // check must be able to widen the budget the CLI set for ordinary steps.
     let config = StepConfig::new(run, step.timeout().or(run.flags.timeout));
+    // `@secrets` applies to this step only when its declaration precedes the
+    // step. The values were decrypted once at setup, but an earlier local
+    // build step must not inherit them just because a later line declared
+    // them.
+    {
+        let mut state = setup.run_state.lock().await;
+        let mut applied =
+            setup.secret_layer_cursor.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        setup.resolved.apply_new_layers(&mut state, step_no, &mut applied);
+    }
     #[cfg(not(feature = "muxy"))]
     if config.transport == super::transport::TransportPolicy::Muxy {
         crate::ui::step_failed(
@@ -557,6 +574,7 @@ async fn run_single_step(
                 secrets: &setup.resolved,
                 log_file: &setup.log_file,
                 cancel: &setup.cancel,
+                step_no,
                 native: &setup.native,
             };
             (None, run_remote_step(&ctx, remote, hosts, config).await)
@@ -1335,6 +1353,7 @@ pub(super) async fn run_remote_step(
             config,
             secrets: ctx.secrets,
             host_alias: alias.as_deref(),
+            step_no: ctx.step_no,
             log_file: ctx.log_file,
             cancel: ctx.cancel,
         })
@@ -1365,6 +1384,7 @@ pub(super) async fn run_remote_step(
         let secrets = Arc::clone(ctx.secrets);
         let log_file = ctx.log_file.clone();
         let cancel = ctx.cancel.clone();
+        let step_no = ctx.step_no;
         let native = native.clone();
         tasks.spawn(async move {
             // Never run unthrottled when the semaphore is closed.
@@ -1376,6 +1396,7 @@ pub(super) async fn run_remote_step(
                 config,
                 shell_cache,
                 secrets: &secrets,
+                step_no,
                 log_file: &log_file,
                 cancel,
                 native: &native,
@@ -1395,13 +1416,23 @@ struct RemoteLocalArgs<'a> {
     config: StepConfig,
     secrets: &'a Arc<ResolvedSecrets>,
     host_alias: Option<&'a str>,
+    step_no: usize,
     log_file: &'a LogFile,
     cancel: &'a Cancel,
 }
 
 async fn run_remote_step_local(args: RemoteLocalArgs<'_>) -> Result<Vec<(String, HostOutcome)>> {
-    let RemoteLocalArgs { ui, run_state, remote, config, secrets, host_alias, log_file, cancel } =
-        args;
+    let RemoteLocalArgs {
+        ui,
+        run_state,
+        remote,
+        config,
+        secrets,
+        host_alias,
+        step_no,
+        log_file,
+        cancel,
+    } = args;
     if config.dry_run || config.verbose >= 2 {
         ui.lock().await.payload_preview(
             &format!("Local Payload (remote block @{})", remote.target.text),
@@ -1415,7 +1446,7 @@ async fn run_remote_step_local(args: RemoteLocalArgs<'_>) -> Result<Vec<(String,
     // playbook can iterate them — exactly what the remote path does.
     let mut extra = build_env(run_state, &remote.env).await;
     if let Some(alias) = host_alias {
-        secrets.overlay(&mut extra, alias);
+        secrets.overlay(&mut extra, alias, step_no);
     }
 
     // The guard must observe the same environment as the block: run-state
@@ -1424,7 +1455,7 @@ async fn run_remote_step_local(args: RemoteLocalArgs<'_>) -> Result<Vec<(String,
     if let Some(guard) = &remote.guard {
         let mut guard_env = build_env(run_state, &remote.env).await;
         if let Some(alias) = host_alias {
-            secrets.overlay(&mut guard_env, alias);
+            secrets.overlay(&mut guard_env, alias, step_no);
         }
         // A dry run must not change anything, so the guard is reported rather
         // than evaluated — the same rule the remote path follows.
@@ -1505,6 +1536,7 @@ struct RemoteHostArgs<'a> {
     config: StepConfig,
     shell_cache: ShellCache,
     secrets: &'a Arc<ResolvedSecrets>,
+    step_no: usize,
     log_file: &'a LogFile,
     cancel: Cancel,
     /// Per-run native-transport state (also the 1-based plan index that names
@@ -1517,8 +1549,18 @@ struct RemoteHostArgs<'a> {
     expect(unused_variables, reason = "the ssh-only build has no native transport to hand it to")
 )]
 async fn run_remote_host(args: RemoteHostArgs<'_>) -> (String, HostOutcome) {
-    let RemoteHostArgs { ui, host, parts, config, shell_cache, secrets, log_file, cancel, native } =
-        args;
+    let RemoteHostArgs {
+        ui,
+        host,
+        parts,
+        config,
+        shell_cache,
+        secrets,
+        step_no,
+        log_file,
+        cancel,
+        native,
+    } = args;
     if config.dry_run {
         return run_syntax_check(SyntaxCheckArgs { ui, host, parts, config, log_file, cancel })
             .await;
@@ -1582,7 +1624,7 @@ async fn run_remote_host(args: RemoteHostArgs<'_>) -> (String, HostOutcome) {
 
     let remote_env = resolve_remote_env(host, &shell_cache, &cancel).await;
     let mut payload_env = with_login_path(parts.env.clone(), remote_env.path.as_deref());
-    secrets.overlay(&mut payload_env, &host.alias);
+    secrets.overlay(&mut payload_env, &host.alias, step_no);
 
     // The guard is folded into the payload: evaluating it used to cost a
     // second SSH round trip, so a guarded step paid double for one
@@ -1600,7 +1642,7 @@ async fn run_remote_host(args: RemoteHostArgs<'_>) -> (String, HostOutcome) {
     // server (never written to disk), lines streamed through the same Ui.
     #[cfg(feature = "muxy")]
     if super::muxy::class_uses_muxy(config, super::StepClass::Remote) {
-        let has_secrets = secrets.has_for_host(&host.alias);
+        let has_secrets = secrets.has_for_host(&host.alias, step_no);
         match super::muxy::ensure_host(
             &native.run,
             host,

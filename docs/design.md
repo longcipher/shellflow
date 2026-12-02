@@ -334,7 +334,9 @@ pub struct ExecutionPlan {
     /// environment into every step costs one pointer copy rather than a deep
     /// copy of every key/value pair.
     pub env: Arc<Vec<EnvEntry>>,
-    /// All `@secrets` file references, in declaration order.
+    /// All `@secrets` file references, in declaration order. Each entry
+    /// carries the 1-based step number it first applies to, so a block above
+    /// the directive never inherits the values.
     pub secrets: Vec<SecretEntry>,
     /// The run's remote staging directory (`@workdir`), if declared.
     pub workdir: Option<Workdir>,
@@ -1705,6 +1707,10 @@ done
 - The directive is a comment, so the playbook remains 100% valid Bash.
 - Repeatable: multiple `@secrets` lines merge in order; later files win on
   key conflicts (matching shell `source` semantics).
+- Scoped to subsequent blocks: the parser records the 1-based number of the
+  next step beside each entry, and the executor injects only entries whose
+  recorded step is at or before the step being run. A local build step written
+  above `@secrets` never receives production credentials.
 - The decrypted keys are **also** exported as the space-separated list
   variable `LT_SECRET_KEYS`, so remote blocks can iterate them without
   knowing the key names ahead of time.
@@ -1720,6 +1726,7 @@ pub struct SecretEntry {
     pub identity: Option<String>,
 }
 // ExecutionPlan gains: pub secrets: Vec<SecretEntry>
+// and a parallel `secret_steps: Vec<usize>` (1-based first step per entry).
 ```
 
 The executor resolves all `SecretEntry` values once, before the first step:
@@ -1734,8 +1741,9 @@ The executor resolves all `SecretEntry` values once, before the first step:
    semantics) and the key list is deduplicated in first-seen order;
 3. parse `KEY=VALUE` lines (blank lines and `#` comments ignored; the first
    `=` splits the key);
-4. insert every key into run-state env (same layer as `@export`, so explicit
-   `@env` still wins on conflicts);
+4. insert the keys into run-state env when the run reaches the first step
+   at or after the declaration (and only once per layer, so a later `@export`
+   can override a value; `@env` still wins in `build_env`);
 5. register every value in the `Ui` mask set (see §S5.3);
 6. export `LT_SECRET_KEYS` into run-state env — **only when there are shared
    keys**. The variable is a *set* of key names; an empty value would be

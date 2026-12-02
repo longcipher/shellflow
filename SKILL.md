@@ -66,7 +66,7 @@ lines belong to the current block.
 | `@server` | `# @server <name> <ssh-spec>` | Alias a host; `<ssh-spec>` = `[user@]host[:port]` or a `~/.ssh/config` host alias |
 | `@group` | `# @group <name> <member>[,<member>…]` | Alias a group of servers |
 | `@env` | `# @env <KEY>` / `# @env <KEY>=<value>` | Inject env into later blocks (remote blocks and every runner step); a bare `@env KEY` reads shellflow's own environment, skipped while unset; literal values are masked in output, and values below the masking threshold are redacted only in the `KEY=value` form |
-| `@secrets` | `# @secrets <file.env.age> [--identity <PATH>]` | Decrypt an age-encrypted env file at run time; inject every key into the block environment, export the space-separated key list as `LT_SECRET_KEYS`, and mask all values. Identity precedence: the directive's `--identity`, then run-wide `-i`, then `$SHELLFLOW_AGE_IDENTITY`, then `~/.config/age/keys.txt`. Resolution is a hard error without a usable identity |
+| `@secrets` | `# @secrets <file.env.age> [--identity <PATH>]` | Decrypt an age-encrypted env file at run time; inject every key into the environment of subsequent blocks, export the space-separated key list as `LT_SECRET_KEYS`, and mask all values. Identity precedence: the directive's `--identity`, then run-wide `-i`, then `$SHELLFLOW_AGE_IDENTITY`, then `~/.config/age/keys.txt`. Resolution is a hard error without a usable identity |
 | `@local` | `# @local` | Following lines run locally (default) |
 | `@remote` | `# @remote <target>` | Following lines stream to the target (alias, group, raw spec) |
 | `@copy` | `# @copy <src> -> <dst> @<target> [--delete] [--exclude <glob>]` | Copy a local path (rsync, or scp fallback); creates the destination dir; `$VAR` interpolated; `--exclude` is repeatable and honored by rsync. On a host without rsync the scp fallback cannot filter or mirror, so a step that asked for `--delete`/`--exclude` **fails closed** unless `--allow-unfiltered-copy` accepts the downgrade |
@@ -125,14 +125,15 @@ mutations confined to `/tmp` unless the user explicitly asks otherwise.
 # @server web1    web1
 # @server api      api
 # @group  all      web1,api
-# @env DEMO_SECRET=demo-not-a-real-secret   # literal value is masked in output
-# @env HOME                              # passthrough from the environment
+# @workdir
+# Literal values are masked in output.
+# @env DEMO_SECRET=demo-not-a-real-secret
+# A bare `@env KEY` is a passthrough from shellflow's environment.
+# @env HOME
 
 # @local
 STAMP="sf-$(date +%s)"
-WORKDIR="/tmp/${STAMP}"
-mkdir -p "${WORKDIR}"
-# @export STAMP,WORKDIR --public
+# @export STAMP --public
 
 # @copy ./playbooks/marker.txt -> $WORKDIR/marker.txt @all
 

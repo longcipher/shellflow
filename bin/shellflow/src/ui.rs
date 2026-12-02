@@ -32,7 +32,7 @@ use std::{
 };
 
 use colored::Colorize;
-use shellflow_core::{ExecutionPlan, SecretMasker, Step, prepare_masks};
+use shellflow_core::{ExecutionPlan, SecretMasker, Step};
 
 /// Verbosity levels, aligned with `-v`/`-vv`/`-vvv`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -103,7 +103,7 @@ fn mask_set() -> &'static RwLock<Arc<MaskSet>> {
 /// Install a mask set without keyed entries (tests).
 #[cfg(test)]
 pub(crate) fn install_masks(masks: Vec<String>, shorts: Vec<(String, String)>) {
-    install_masks_full(masks, shorts, Vec::new());
+    install_masks_full(masks, shorts, Vec::new(), 16);
 }
 
 /// Register every mask category in one write.
@@ -120,10 +120,11 @@ fn install_masks_full(
     masks: Vec<String>,
     shorts: Vec<(String, String)>,
     keyed: Vec<(String, String)>,
+    mask_min_len: usize,
 ) {
     let mut guard = mask_set().write().unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = Arc::new(MaskSet {
-        masks: Arc::new(prepare_masks(&masks)),
+        masks: Arc::new(shellflow_core::prepare_masks_with_min(&masks, mask_min_len)),
         shorts: Arc::new(shorts),
         keyed: Arc::new(keyed),
     });
@@ -136,7 +137,11 @@ fn install_masks_full(
 /// this, a later step echoing the value (or `-vvv`'s `bash -x`) would print
 /// it unredacted to the stream and the `--log-file` audit trail. Values are
 /// merged with the existing set and re-normalized (longest-first).
-pub(crate) fn extend_masks(values: Vec<String>, shorts: Vec<(String, String)>) {
+pub(crate) fn extend_masks(
+    values: Vec<String>,
+    shorts: Vec<(String, String)>,
+    mask_min_len: usize,
+) {
     if values.is_empty() && shorts.is_empty() {
         return;
     }
@@ -147,7 +152,7 @@ pub(crate) fn extend_masks(values: Vec<String>, shorts: Vec<(String, String)>) {
     masks.extend(values);
     all_shorts.extend(shorts);
     *guard = Arc::new(MaskSet {
-        masks: Arc::new(prepare_masks(&masks)),
+        masks: Arc::new(shellflow_core::prepare_masks_with_min(&masks, mask_min_len)),
         shorts: Arc::new(all_shorts),
         keyed,
     });
@@ -354,6 +359,8 @@ impl Ui {
     /// only where they stand alone as a token or under their own key (a
     /// global substring replace would shred unrelated output); `keyed` holds
     /// below-threshold literal `@env` values, redacted only under their key.
+    /// `mask_min_len` is the threshold that classified a value into `masks`;
+    /// it also gates whole-line masks of a multi-line value.
     ///
     /// The set is normalized once (longest-first, de-duplicated) and installed
     /// in the process-wide registry, so every render site — including the
@@ -363,8 +370,9 @@ impl Ui {
         masks: Vec<String>,
         shorts: Vec<(String, String)>,
         keyed: Vec<(String, String)>,
+        mask_min_len: usize,
     ) {
-        install_masks_full(masks, shorts, keyed);
+        install_masks_full(masks, shorts, keyed, mask_min_len);
         self.maskers.clear();
     }
 
@@ -378,8 +386,9 @@ impl Ui {
         &mut self,
         masks: Vec<String>,
         shorts: Vec<(String, String)>,
+        mask_min_len: usize,
     ) {
-        extend_masks(masks, shorts);
+        extend_masks(masks, shorts, mask_min_len);
         self.maskers.clear();
     }
 
@@ -910,7 +919,7 @@ mod tests {
                 .contains("demo-not-a-real-password"),
             "unregistered values are not masked"
         );
-        super::extend_masks(vec!["demo-not-a-real-password".to_string()], Vec::new());
+        super::extend_masks(vec!["demo-not-a-real-password".to_string()], Vec::new(), 16);
         assert_eq!(super::redact("the value is demo-not-a-real-password"), "the value is ***");
     }
 

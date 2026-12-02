@@ -1226,6 +1226,63 @@ fn secrets_injected_and_masked_in_local_mode() -> TestResult<()> {
     Ok(())
 }
 
+#[test]
+fn secrets_do_not_reach_a_block_declared_above_them() -> TestResult<()> {
+    // `@secrets` injects into subsequent blocks. A local build step written
+    // above the directive must not inherit production credentials merely
+    // because they were decrypted once at setup.
+    let sb = Sandbox::new("secrets-scope")?;
+    let key = sb.dir.join("keys.txt");
+    let out = sb.run_args(&["keys", "generate", "-o", &key.display().to_string()])?;
+    assert_eq!(status_code(&out), 0);
+
+    let out = sb.run_args(&["keys", "public", "-i", &key.display().to_string()])?;
+    let pubkey = String::from_utf8_lossy(&out.stdout).trim().to_string();
+
+    let plain = sb.dir.join("scope.env");
+    fs::write(&plain, "SCOPED_SECRET=supersecret_xyz_123\n").map_err(|e| e.to_string())?;
+    let age = sb.dir.join("scope.env.age");
+    let out = sb.run_args(&[
+        "secret",
+        "encrypt",
+        "-r",
+        &pubkey,
+        "-o",
+        &age.display().to_string(),
+        &plain.display().to_string(),
+    ])?;
+    assert_eq!(status_code(&out), 0);
+
+    let marker = sb.dir.join("before.txt");
+    let script = sb.script(&format!(
+        "# @local\n\
+         if [ \"${{SCOPED_SECRET+x}}\" = x ]; then printf leaked > '{}'; else printf clean > '{}'; fi\n\
+         # @secrets {}\n\
+         # @local\n\
+         echo \"after=$SCOPED_SECRET\"\n",
+        marker.display(),
+        marker.display(),
+        age.display()
+    ))?;
+    let out = sb.run(&script, &["-i", &key.display().to_string()])?;
+    assert_eq!(
+        status_code(&out),
+        0,
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&marker).map_err(|e| e.to_string())?,
+        "clean",
+        "a block declared before `@secrets` saw the secret"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("supersecret_xyz_123"), "secret leaked: {stdout}");
+    assert!(stdout.contains("after=***"), "the later block did not receive the secret: {stdout}");
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Here-document bodies are data, never directives
 // ---------------------------------------------------------------------------
@@ -1423,6 +1480,26 @@ fn local_verbose_preview_masks_secrets() -> TestResult<()> {
     assert_eq!(status_code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.contains("LEAKCANARY123"), "secret leaked into -vvv output: {stdout}");
+    assert!(stdout.contains("***"), "mask not applied: {stdout}");
+    Ok(())
+}
+
+#[test]
+fn a_single_quote_secret_is_masked_in_the_verbose_preview() -> TestResult<()> {
+    // `render_env` escapes `'` as `'\''`, so the preview text does not
+    // contain the raw value. The mask set must include the escaped spelling,
+    // or the payload header and the `bash -x` trace print the secret.
+    let sb = Sandbox::new("quote-mask")?;
+    let script = sb.script(
+        "# @env TOKEN=LEAK'CANARY123\n\
+         # @local\n\
+         echo \"$TOKEN\"\n",
+    )?;
+    let out = sb.run(&script, &["-vvv"])?;
+    assert_eq!(status_code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("LEAK"), "escaped secret leaked into -vvv output: {stdout}");
+    assert!(!stdout.contains("CANARY"), "escaped secret tail leaked into -vvv output: {stdout}");
     assert!(stdout.contains("***"), "mask not applied: {stdout}");
     Ok(())
 }

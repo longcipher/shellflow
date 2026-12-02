@@ -120,6 +120,15 @@ fn stage_with(path: &Path, bytes: &[u8], mode: u32, seed: u128) -> Result<PathBu
     let parent =
         path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let base = path.file_name().map_or_else(|| "out".into(), |n| n.to_string_lossy().into_owned());
+    // Keep the staging name short enough for NAME_MAX on every supported
+    // filesystem. The cap is in **bytes**: 64 characters of a 4-byte script
+    // would already exceed the limit before the pid and nonce are appended.
+    // Truncate at a character boundary so the name stays valid UTF-8.
+    let mut end = base.len().min(64);
+    while end > 0 && !base.is_char_boundary(end) {
+        end -= 1;
+    }
+    let base = &base[..end];
     let pid = std::process::id();
 
     let mut last_err: Option<SecretsError> = None;
@@ -171,13 +180,15 @@ fn stage_file(temp: &Path, bytes: &[u8], mode: u32) -> Result<(), SecretsError> 
             .mode(mode)
             .open(temp)
             .map_err(err)?;
+        // Bind the mode to the open descriptor (`fchmod`) instead of calling
+        // `set_permissions` on the path after the write: a path-based chmod is
+        // a second lookup, and the file is visible under its final name (and
+        // umask-derived mode) for that whole window.
+        file.set_permissions(fs::Permissions::from_mode(mode)).map_err(err)?;
         file.write_all(bytes).map_err(err)?;
         file.flush().map_err(err)?;
         file.sync_all().map_err(err)?;
     }
-    // `create_new` applies `mode` only at creation; set it explicitly so the
-    // staging file's mode is guaranteed even under a restrictive umask.
-    fs::set_permissions(temp, fs::Permissions::from_mode(mode)).map_err(err)?;
     Ok(())
 }
 
@@ -232,6 +243,27 @@ mod tests {
         write_new_file(&path, b"first", 0o600).expect("write");
         assert!(write_new_file(&path, b"second", 0o600).is_err(), "must refuse to overwrite");
         assert_eq!(std::fs::read(&path).expect("read"), b"first");
+    }
+
+    #[test]
+    fn a_long_destination_name_still_stages() {
+        // The staging name appends `.tmp.<pid>.<nonce>`; without truncating
+        // the base, a destination close to NAME_MAX failed with ENAMETOOLONG
+        // before the rename could even start.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("a".repeat(200));
+        write_atomic(&path, b"payload", 0o600).expect("a long name must stage");
+        assert_eq!(std::fs::read(&path).expect("read"), b"payload");
+    }
+
+    #[test]
+    fn a_long_multibyte_destination_name_still_stages() {
+        // The byte cap, not a character cap: 60 four-byte characters are 240
+        // bytes, and the pid/nonce suffix must still fit under NAME_MAX.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("😀".repeat(60));
+        write_atomic(&path, b"payload", 0o600).expect("a multibyte name must stage");
+        assert_eq!(std::fs::read(&path).expect("read"), b"payload");
     }
 
     #[test]

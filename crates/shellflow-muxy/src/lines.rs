@@ -27,6 +27,11 @@ pub struct Screen {
     pub reset: bool,
     /// The server's retained scrollback row count.
     pub history_total: u64,
+    /// Whether the cursor was on the last row before this frame.
+    ///
+    /// Only then can the next newline scroll the screen; a cursor above the
+    /// bottom means the frame can only append or rewrite in place.
+    pub cursor_at_bottom: bool,
 }
 
 /// What one [`LineAssembler::push`] produces.
@@ -55,6 +60,13 @@ pub struct LineAssembler {
     marker: String,
     history_total: u64,
     initialized: bool,
+    /// How many leading rows of `prev` are not real output (the bootstrap
+    /// echo and the begin marker). `finish` and the gap path must never emit
+    /// them, and `push` must not treat a rewrite of one of these rows as a
+    /// scroll.
+    skip_top: usize,
+    /// Whether the cursor was on the last row of `prev`.
+    prev_cursor_at_bottom: bool,
 }
 
 impl LineAssembler {
@@ -67,6 +79,8 @@ impl LineAssembler {
             marker: marker.to_string(),
             history_total: 0,
             initialized: false,
+            skip_top: 0,
+            prev_cursor_at_bottom: false,
         }
     }
 
@@ -78,6 +92,8 @@ impl LineAssembler {
             self.prev.clone_from(cur);
             self.history_total = screen.history_total;
             self.initialized = true;
+            self.skip_top = self.hidden_prefix(cur);
+            self.prev_cursor_at_bottom = screen.cursor_at_bottom;
             return Push::default();
         }
         if screen.reset {
@@ -87,52 +103,59 @@ impl LineAssembler {
             // previous screen is a sync, not a redraw.
             let delta = screen.history_total.saturating_sub(self.history_total);
             let shift = departure_shift(&self.prev, cur);
+            let was_armed = self.armed;
             self.prev.clone_from(cur);
             self.history_total = screen.history_total;
-            if delta == 0 && shift > 0 {
+            self.skip_top = self.hidden_prefix(cur);
+            self.prev_cursor_at_bottom = screen.cursor_at_bottom;
+            // Before the marker the step has not started yet: a shell rc file
+            // or a boot message that clears the screen is startup noise, not
+            // a TUI.
+            if was_armed && delta == 0 && shift > 0 {
                 return Push { tui_redraw: true, ..Push::default() };
             }
             return Push::default();
         }
-        let shift = departure_shift(&self.prev, cur);
         let delta = screen.history_total.saturating_sub(self.history_total);
-        self.history_total = screen.history_total;
+        let shift = scroll_shift(&self.prev, cur, self.prev_cursor_at_bottom);
 
-        let missing = delta.saturating_sub(shift as u64);
-        let mut lines: Vec<String> =
-            self.prev.iter().take(shift).map(|line| collapse_cr(line)).collect();
-        self.prev.clone_from(cur);
-
-        if !self.armed {
-            if let Some(index) = lines.iter().position(|line| line.contains(&self.marker)) {
+        // A marker that leaves this frame is dropped together with everything
+        // above it; rows after it that also left are real output.
+        let emit_from = match self.prev.iter().position(|line| line.contains(&self.marker)) {
+            Some(index) if index < shift => {
                 self.armed = true;
-                lines = lines.split_off(index + 1);
-                // The marker scrolled off, so every row on screen postdates
-                // it: `prev` is already clean.
-            } else if let Some(index) = cur.iter().position(|line| line.contains(&self.marker)) {
-                self.armed = true;
-                lines.clear();
-                // The marker is still on screen: rows above it are bootstrap
-                // echo and prompts, and must never be emitted when they later
-                // scroll off. Truncate the baseline past the marker.
-                self.prev = cur.split_at(index + 1).1.to_vec();
-                return Push { lines, missing, tui_redraw: false };
-            } else {
-                lines.clear();
+                index + 1
             }
-        }
+            _ => self.skip_top,
+        };
+        let emit_from = if self.armed && emit_from < shift { emit_from } else { shift };
+        let lines: Vec<String> =
+            self.prev[emit_from..shift].iter().map(|line| collapse_cr(line)).collect();
 
-        Push { lines, missing, tui_redraw: false }
+        self.history_total = screen.history_total;
+        self.prev.clone_from(cur);
+        self.skip_top = self.hidden_prefix(cur);
+        self.prev_cursor_at_bottom = screen.cursor_at_bottom;
+
+        Push { lines, missing: delta.saturating_sub(shift as u64), tui_redraw: false }
     }
 
     /// Feed gap rows fetched from `HistoryPage`; they are already complete.
     #[must_use]
     pub fn feed_gap(&mut self, rows: &[String]) -> Vec<String> {
-        if !self.armed {
-            if let Some(index) = rows.iter().position(|line| line.contains(&self.marker)) {
-                self.armed = true;
-                return rows.split_at(index + 1).1.iter().map(|line| collapse_cr(line)).collect();
+        // A gap may still start in the bootstrap echo when the marker is on
+        // screen; always drop through the marker, armed or not.
+        if let Some(index) = rows.iter().position(|line| line.contains(&self.marker)) {
+            // The gap is older than the current screen, so every row in
+            // `prev` is after the marker. Without resetting `skip_top`, a
+            // later `finish` would discard that on-screen tail.
+            if !self.armed {
+                self.skip_top = 0;
             }
+            self.armed = true;
+            return rows.split_at(index + 1).1.iter().map(|line| collapse_cr(line)).collect();
+        }
+        if !self.armed {
             return Vec::new();
         }
         rows.iter().map(|line| collapse_cr(line)).collect()
@@ -141,15 +164,15 @@ impl LineAssembler {
     /// Flush the rows still on screen when the session ends.
     #[must_use]
     pub fn finish(&mut self) -> Vec<String> {
-        let mut tail: Vec<String> = self.prev.iter().map(|line| collapse_cr(line)).collect();
         if !self.armed {
-            if let Some(index) = tail.iter().position(|line| line.contains(&self.marker)) {
-                self.armed = true;
-                tail = tail.split_off(index + 1);
-            } else {
+            let Some(index) = self.prev.iter().position(|line| line.contains(&self.marker)) else {
                 return Vec::new();
-            }
+            };
+            self.armed = true;
+            self.skip_top = index + 1;
         }
+        let mut tail: Vec<String> =
+            self.prev.iter().skip(self.skip_top).map(|line| collapse_cr(line)).collect();
         while tail.last().is_some_and(|line| line.trim().is_empty()) {
             tail.pop();
         }
@@ -161,6 +184,22 @@ impl LineAssembler {
     pub const fn armed(&self) -> bool {
         self.armed
     }
+
+    /// Mark the rows through the begin marker as hidden, and return the count.
+    ///
+    /// When the marker is not on this frame the answer is "everything" while
+    /// the step has not started, and "nothing" once it has: the marker has
+    /// scrolled off and every row is real output.
+    fn hidden_prefix(&mut self, rows: &[String]) -> usize {
+        if let Some(index) = rows.iter().position(|line| line.contains(&self.marker)) {
+            self.armed = true;
+            index + 1
+        } else if self.armed {
+            0
+        } else {
+            rows.len()
+        }
+    }
 }
 
 /// How many rows left the top: `prev.len() - k` for the largest overlap `k`.
@@ -170,6 +209,26 @@ fn departure_shift(prev: &[String], cur: &[String]) -> usize {
     // is no loop condition to mutate into an underflow.
     let k = (1..=max_k).rev().find(|&k| prev[prev.len() - k..] == cur[..k]).unwrap_or(0);
     prev.len() - k
+}
+
+/// The scroll distance, with the in-place cases the raw diff cannot see.
+///
+/// A frame whose previous cursor was above the last row cannot have scrolled:
+/// the next newline only advances the cursor. The raw suffix search would
+/// still report the whole screen as departed when an in-place append leaves no
+/// overlap, echoing the marker and every earlier line.
+fn scroll_shift(prev: &[String], cur: &[String], prev_cursor_at_bottom: bool) -> usize {
+    if prev.is_empty() || !prev_cursor_at_bottom {
+        return 0;
+    }
+    let shift = departure_shift(prev, cur);
+    // On a full screen, an in-place rewrite (top row unchanged, no
+    // suffix/prefix overlap) is not a scroll. A real scroll changes the top
+    // row, or leaves an overlap the search can find.
+    if shift == prev.len() && prev.first() == cur.first() {
+        return 0;
+    }
+    shift
 }
 
 /// A `\r` rewrite collapses to the text after the last `\r`, exactly like
@@ -193,7 +252,20 @@ mod tests {
     }
 
     fn screen(rows: &[&str], history_total: u64) -> Screen {
-        Screen { rows: rows.iter().map(ToString::to_string).collect(), reset: false, history_total }
+        // The test helper describes a frame whose cursor is at the bottom, the
+        // state in which the next newline scrolls. Non-scroll tests build the
+        // `Screen` literal directly with `cursor_at_bottom: false`.
+        Screen {
+            rows: rows.iter().map(ToString::to_string).collect(),
+            reset: false,
+            history_total,
+            cursor_at_bottom: true,
+        }
+    }
+
+    /// A frame whose cursor is above the bottom: it cannot have scrolled.
+    fn screen_above_bottom(rows: &[&str], history_total: u64) -> Screen {
+        Screen { cursor_at_bottom: false, ..screen(rows, history_total) }
     }
 
     #[test]
@@ -316,13 +388,46 @@ mod tests {
     #[test]
     fn reset_without_scroll_is_a_tui_redraw() {
         let mut asm = assembler();
-        let _ = asm.push(&screen(&["a", "b"], 0));
+        // The marker arms the assembler first: a reset in the bootstrap noise
+        // before the step starts is not a TUI.
+        let _ = asm.push(&screen(&["@@shellflow:begin:r/s@@", "a", "b"], 0));
         let out = asm.push(&Screen {
             rows: vec!["X".to_string(), "Y".to_string()],
             reset: true,
             history_total: 0,
+            cursor_at_bottom: true,
         });
         assert!(out.tui_redraw);
+    }
+
+    #[test]
+    fn a_reset_before_the_marker_is_startup_noise() {
+        let mut asm = assembler();
+        let _ = asm.push(&screen(&["boot message", "prompt $"], 0));
+        let out = asm.push(&Screen {
+            rows: vec!["cleared".to_string(), "prompt $".to_string()],
+            reset: true,
+            history_total: 0,
+            cursor_at_bottom: true,
+        });
+        assert!(!out.tui_redraw, "an rc file clearing the screen is not a TUI");
+        assert!(!asm.armed());
+    }
+
+    #[test]
+    fn content_appended_before_the_screen_fills_is_not_a_scroll() {
+        // A screen whose cursor is above the bottom only gains a line: the
+        // suffix search used to report every row as departed, echo the marker,
+        // and leave the baseline one row out of phase.
+        let mut asm = assembler();
+        let _ = asm.push(&screen_above_bottom(&["@@shellflow:begin:r/s@@", "", "", ""], 0));
+        let out = asm.push(&screen_above_bottom(&["@@shellflow:begin:r/s@@", "hello", "", ""], 0));
+        assert!(out.lines.is_empty(), "a line that is still on screen is not emitted: {out:?}");
+        assert_eq!(out.missing, 0);
+        let out =
+            asm.push(&screen_above_bottom(&["@@shellflow:begin:r/s@@", "hello", "world", ""], 0));
+        assert!(out.lines.is_empty(), "the marker must not be echoed: {out:?}");
+        assert_eq!(asm.finish(), vec!["hello".to_string(), "world".to_string()]);
     }
 
     #[test]
@@ -333,6 +438,7 @@ mod tests {
             rows: vec!["X".to_string(), "Y".to_string()],
             reset: true,
             history_total: 1,
+            cursor_at_bottom: true,
         });
         assert!(!out.tui_redraw);
     }
@@ -345,6 +451,7 @@ mod tests {
             rows: vec!["a".to_string(), "b".to_string()],
             reset: true,
             history_total: 0,
+            cursor_at_bottom: true,
         });
         assert!(!out.tui_redraw);
     }
@@ -358,6 +465,19 @@ mod tests {
             "real".to_string(),
         ]);
         assert_eq!(out, vec!["real".to_string()]);
+    }
+
+    #[test]
+    fn a_gap_that_arms_the_marker_keeps_the_on_screen_tail() {
+        // The assembler was initialized after the marker had already scrolled
+        // off; the gap supplies the marker. `finish` must still emit the rows
+        // that are on screen now.
+        let mut asm = assembler();
+        let _ = asm.push(&screen_above_bottom(&["real-one", "real-two"], 0));
+        assert!(!asm.armed());
+        let gap = asm.feed_gap(&["@@shellflow:begin:r/s@@".to_string(), "old".to_string()]);
+        assert_eq!(gap, vec!["old".to_string()]);
+        assert_eq!(asm.finish(), vec!["real-one".to_string(), "real-two".to_string()]);
     }
 
     #[test]
@@ -389,7 +509,7 @@ mod tests {
             // real-server test instead.
             let mut asm = LineAssembler::new("MARK");
             // Seed with the marker so everything is armed.
-            let _ = asm.push(&Screen { rows: vec!["MARK".to_string(), String::new(), String::new(), String::new()], reset: false, history_total: 0 });
+            let _ = asm.push(&Screen { rows: vec!["MARK".to_string(), String::new(), String::new(), String::new()], reset: false, history_total: 0, cursor_at_bottom: true });
             let mut screen: Vec<String> = vec!["MARK".to_string(), String::new(), String::new(), String::new()];
             let mut emitted: Vec<String> = Vec::new();
             let mut expected: Vec<String> = Vec::new();
@@ -404,7 +524,7 @@ mod tests {
                 }
                 screen.push(line);
                 let history = (i as u64) + 1;
-                let out = asm.push(&Screen { rows: screen.clone(), reset: false, history_total: history });
+                let out = asm.push(&Screen { rows: screen.clone(), reset: false, history_total: history, cursor_at_bottom: true });
                 prop_assert_eq!(out.missing, 0);
                 prop_assert!(!out.tui_redraw);
                 emitted.extend(out.lines);

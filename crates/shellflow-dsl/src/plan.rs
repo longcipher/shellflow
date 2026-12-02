@@ -1038,6 +1038,13 @@ pub struct ExecutionPlan {
     pub(crate) env: Arc<Vec<EnvEntry>>,
     /// All `@secrets` file references in declaration order.
     pub(crate) secrets: Vec<SecretEntry>,
+    /// The 1-based first step of each entry in [`Self::secrets`], parallel to
+    /// that list.
+    ///
+    /// Kept beside the public `SecretEntry` rather than inside it: adding a
+    /// field to a published struct breaks downstream struct literals, while a
+    /// missing parallel entry is an internal invariant that can be tested.
+    pub(crate) secret_steps: Vec<usize>,
     /// The managed work directory for this run (`@workdir`).
     pub(crate) workdir: Option<Workdir>,
     /// The steps, in declaration order.
@@ -1067,6 +1074,13 @@ impl ExecutionPlan {
     #[must_use]
     pub fn secrets(&self) -> &[SecretEntry] {
         &self.secrets
+    }
+
+    /// The 1-based step number of the first step each `secrets()` entry
+    /// applies to, in the same order as [`Self::secrets`].
+    #[must_use]
+    pub fn secret_steps(&self) -> &[usize] {
+        &self.secret_steps
     }
 
     /// The managed work directory, when the playbook declared one.

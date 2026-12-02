@@ -124,6 +124,14 @@ pub fn scan_openers(line: &str) -> Vec<Heredoc> {
                 word_start = false;
             }
             b'#' if word_start => break,
+            b'(' if bytes.get(i + 1) == Some(&b'(') => {
+                // `(( … ))` / `$(( … ))` is arithmetic, not a command list:
+                // the `<<` inside it is a left shift, not a here-document
+                // opener. Skipping the arithmetic region keeps a legitimate
+                // `val=$(( 1 << 4 ))` from swallowing every following line.
+                i = arithmetic_end(bytes, i + 2);
+                word_start = true;
+            }
             b'<' if bytes.get(i + 1) == Some(&b'<') => {
                 if bytes.get(i + 2) == Some(&b'<') {
                     // `<<<` is a here-string: no body, no terminator.
@@ -165,6 +173,41 @@ fn quote_end(bytes: &[u8], mut start: usize, quote: u8, escapes: bool) -> usize 
         start += 1;
     }
     bytes.len()
+}
+
+/// Index just past the closing `))` of an arithmetic expression, or the line
+/// length when it is unterminated.
+///
+/// `start` points just past the opening `((`. Parentheses nest, and quoted
+/// regions are skipped so a `)` inside a string does not close the expression.
+fn arithmetic_end(bytes: &[u8], mut start: usize) -> usize {
+    let mut depth = 2_usize;
+    // Bounded by the length of the line, so a start that stopped advancing
+    // cannot spin forever.
+    for _ in 0..=bytes.len() {
+        let Some(&byte) = bytes.get(start) else {
+            break;
+        };
+        match byte {
+            b'\\' => start = (start + 2).min(bytes.len()),
+            quote @ (b'\'' | b'"') => {
+                start = quote_end(bytes, start + 1, quote, quote == b'"');
+            }
+            b'(' => {
+                depth += 1;
+                start += 1;
+            }
+            b')' => {
+                depth -= 1;
+                start += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => start += 1,
+        }
+    }
+    start
 }
 
 /// Read the here-document that starts at `start` (just past `<<`).
@@ -271,8 +314,13 @@ const fn is_tag_end(byte: u8) -> bool {
 }
 
 /// Whether `byte` ends the current word for the purpose of comment detection.
+///
+/// `=` is deliberately **not** here: `FOO=#bar <<EOF` keeps `#bar` inside the
+/// assignment word, so Bash does not start a comment there and the
+/// here-document that follows must still be tracked. A comment after a real
+/// separator (space, `;`, `|`, …) is still recognized.
 const fn starts_word(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' | b'=')
+    matches!(byte, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>')
 }
 
 #[cfg(test)]
@@ -283,6 +331,32 @@ mod tests {
 
     fn tags(line: &str) -> Vec<String> {
         scan_openers(line).into_iter().map(|heredoc| heredoc.tag).collect()
+    }
+
+    #[test]
+    fn arithmetic_left_shift_is_not_a_heredoc() {
+        // `<<` in an arithmetic expression is a left shift. Treating it as a
+        // here-document opener swallowed the rest of a valid script (and made
+        // the file fail with "unterminated here-document").
+        for line in
+            ["val=$(( 1 << 4 ))", "(( flags << 1 ))", "(( (a + b) << 2 ))", "echo $(( x << y ))"]
+        {
+            assert!(scan_openers(line).is_empty(), "`{line}` must open nothing");
+        }
+    }
+
+    #[test]
+    fn a_hash_after_an_equals_sign_is_not_a_comment() {
+        // In Bash `#` starts a comment only at the start of a word.
+        // `FOO=#bar` is an assignment word, so the here-document after it is
+        // real and its body must be protected.
+        assert_eq!(tags("FOO=#bar <<EOF"), vec!["EOF"]);
+        assert_eq!(tags("echo x=#y <<EOF"), vec!["EOF"]);
+    }
+
+    #[test]
+    fn an_arithmetic_expression_can_be_followed_by_a_real_heredoc() {
+        assert_eq!(tags("val=$(( 1 << 4 )) && cat <<EOF"), vec!["EOF"]);
     }
 
     #[test]

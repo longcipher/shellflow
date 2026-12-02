@@ -59,6 +59,16 @@ pub fn parse_env_file(content: &str) -> Result<Vec<(String, String)>, SecretsErr
             });
         }
         let value = strip_quotes(value);
+        // A shell value cannot contain NUL: `Command::env` rejects it, and a
+        // NUL written into an `export KEY='…'` header is silently truncated by
+        // bash. Either way the target would receive a different credential
+        // than the one the operator sealed, so reject the file instead.
+        if value.contains('\0') {
+            return Err(SecretsError::MalformedEnv {
+                line: idx + 1,
+                reason: "value must not contain a NUL byte".to_string(),
+            });
+        }
         match out.iter_mut().find(|(k, _)| k == key) {
             // Later assignment wins; the key keeps its original position.
             Some(slot) => slot.1 = value,
@@ -163,6 +173,21 @@ mod tests {
     fn empty_input_yields_empty() {
         assert!(parse_env_file("").expect("parse").is_empty());
         assert!(parse_env_file("\n\n# x\n").expect("parse").is_empty());
+    }
+
+    #[test]
+    fn a_nul_byte_in_a_value_is_rejected() {
+        // `Command::env` rejects NUL and bash drops it from an export line:
+        // either way the target would see a value different from the sealed
+        // one, so the file must not parse.
+        let err = parse_env_file("A=left\0right\n").expect_err("a NUL value must be rejected");
+        match err {
+            SecretsError::MalformedEnv { line, reason } => {
+                assert_eq!(line, 1);
+                assert!(reason.contains("NUL"), "unexpected reason: {reason}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     proptest::proptest! {

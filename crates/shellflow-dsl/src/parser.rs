@@ -50,6 +50,12 @@ struct State {
     pending_guard: Option<String>,
     /// `@timeout` for the next block.
     pending_timeout: Option<u64>,
+    /// Number of plan steps at the most recent `@secrets` declaration.
+    ///
+    /// `@copy`/`@assert` steps normally merge with the previous step, but a
+    /// step created before a secret declaration must not absorb one created
+    /// after it: the secret layer is scoped by step index.
+    merge_barrier: usize,
     /// `@export` variables for the pending local block.
     pending_export: Vec<ExportVar>,
     /// The target of the most recent step, inherited by an assertion that
@@ -72,6 +78,7 @@ impl State {
             pending_name: None,
             pending_guard: None,
             pending_timeout: None,
+            merge_barrier: 0,
             pending_export: Vec::new(),
             group_lines: BTreeMap::new(),
             heredocs: HeredocTracker::default(),
@@ -436,7 +443,13 @@ impl State {
             }
         }
 
+        let from_step = self.plan.steps.len() + 1;
         self.plan.secrets.push(SecretEntry { file, identity });
+        self.plan.secret_steps.push(from_step);
+        // A copy/assert step before this point must not merge with one
+        // created after it, or the new step would retain the old step index
+        // and never see the secret layer.
+        self.merge_barrier = self.plan.steps.len();
         Ok(())
     }
 
@@ -562,8 +575,10 @@ impl State {
             match flag.as_str() {
                 "--delete" => delete = true,
                 "--exclude" => {
+                    // `split_words` already removed one layer of quotes; a
+                    // second `strip_surrounding_quotes` would eat quotes that
+                    // are part of the glob.
                     let glob = flag_value(value, flag, "copy", line)?;
-                    let glob = shellflow_text::strip_surrounding_quotes(glob).trim().to_string();
                     if glob.is_empty() {
                         return Err(ParseError::InvalidDirective {
                             line,
@@ -571,7 +586,7 @@ impl State {
                             reason: "`--exclude` glob must not be empty".to_string(),
                         });
                     }
-                    excludes.push(glob);
+                    excludes.push(glob.to_string());
                 }
                 other => {
                     return Err(unknown_flag("copy", other, line));
@@ -609,6 +624,7 @@ impl State {
         // part of the merge key: an intervening `@env` changes the transfer
         // environment, so it must start a new step.
         let mergeable = name.is_none() &&
+            self.plan.steps.len() > self.merge_barrier &&
             self.plan.steps.last().is_some_and(|step| {
                 matches!(step, Step::Transfer(TransferStep::Copy(existing))
                     if existing.target.text == target
@@ -953,9 +969,15 @@ impl State {
         let mut headers: Vec<String> = Vec::new();
         let mut tokens = split_words(payload).into_iter();
         while let Some(token) = tokens.next() {
-            match token.as_str() {
+            // Accept `--flag=value` like every other directive: `--expect=200`
+            // and `--method=POST` must not be reported as unknown flags.
+            let (flag, inline) = match token.split_once('=') {
+                Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_string())),
+                _ => (token.as_str(), None),
+            };
+            match flag {
                 "--expect" => {
-                    let Some(codes) = tokens.next() else {
+                    let Some(codes) = inline.or_else(|| tokens.next()) else {
                         return Err(ParseError::InvalidDirective {
                             line,
                             directive: "assert_health".to_string(),
@@ -975,7 +997,7 @@ impl State {
                     }
                 }
                 "--method" => {
-                    let Some(raw) = tokens.next() else {
+                    let Some(raw) = inline.or_else(|| tokens.next()) else {
                         return Err(ParseError::InvalidDirective {
                             line,
                             directive: "assert_health".to_string(),
@@ -993,17 +1015,20 @@ impl State {
                     method = Some(raw);
                 }
                 "--body" => {
-                    let Some(raw) = tokens.next() else {
+                    let Some(raw) = inline.or_else(|| tokens.next()) else {
                         return Err(ParseError::InvalidDirective {
                             line,
                             directive: "assert_health".to_string(),
                             reason: "`--body` requires a request body".to_string(),
                         });
                     };
-                    body = Some(shellflow_text::strip_surrounding_quotes(&raw));
+                    // The quote layer was already removed by `split_words`;
+                    // stripping again would turn a literal `"hello"` body into
+                    // `hello`.
+                    body = Some(raw);
                 }
                 "--header" => {
-                    let Some(raw) = tokens.next() else {
+                    let Some(raw) = inline.or_else(|| tokens.next()) else {
                         return Err(ParseError::InvalidDirective {
                             line,
                             directive: "assert_health".to_string(),
@@ -1017,7 +1042,7 @@ impl State {
                             reason: format!("invalid header `{raw}` (want `Name:value`)"),
                         });
                     }
-                    headers.push(shellflow_text::strip_surrounding_quotes(&raw));
+                    headers.push(raw);
                 }
                 other if other.starts_with("--") => {
                     return Err(unknown_flag("assert_health", other, line));
@@ -1047,7 +1072,7 @@ impl State {
                             reason: "expected `<url> [@<target>] [--expect CODES]`".to_string(),
                         });
                     }
-                    url = Some(shellflow_text::strip_surrounding_quotes(other));
+                    url = Some(other.to_string());
                 }
             }
         }
@@ -1193,7 +1218,9 @@ impl State {
                     reason: "expected `<path> [@<target>]`".to_string(),
                 });
             }
-            path = Some(shellflow_text::strip_surrounding_quotes(&token));
+            // `split_words` already removed the quoting layer: stripping
+            // again would eat a literal quote that belongs to the path.
+            path = Some(token);
         }
         let Some(path) = path else {
             return Err(ParseError::InvalidDirective {
@@ -1253,6 +1280,7 @@ impl State {
         timeout: Option<u64>,
     ) {
         let mergeable = name.is_none() &&
+            self.plan.steps.len() > self.merge_barrier &&
             self.plan.steps.last().is_some_and(|step| {
                 matches!(step, Step::Assert(existing)
                     if existing.target.text == target && existing.timeout == timeout)
@@ -2841,6 +2869,32 @@ pub fn parse_script(input: &str) -> Result<ExecutionPlan, ParseError> {
 
     state.flush();
 
+    // Metadata attaches to the next block. A file that ends with only
+    // metadata (because the block was deleted or commented out) used to parse
+    // into a plan that silently ignored it; report it instead.
+    let end_line = input.lines().count().max(1);
+    if let Some(name) = &state.pending_name {
+        return Err(ParseError::InvalidDirective {
+            line: end_line,
+            directive: "name".to_string(),
+            reason: format!("`@name {name}` has no following block"),
+        });
+    }
+    if let Some(command) = &state.pending_guard {
+        return Err(ParseError::InvalidDirective {
+            line: end_line,
+            directive: "only_if".to_string(),
+            reason: format!("`@only_if {command}` has no following block"),
+        });
+    }
+    if let Some(seconds) = state.pending_timeout {
+        return Err(ParseError::InvalidDirective {
+            line: end_line,
+            directive: "timeout".to_string(),
+            reason: format!("`@timeout {seconds}` has no following block"),
+        });
+    }
+
     for (group, members) in &state.plan.groups {
         // The key is always inserted when the group is declared, so the
         // lookup cannot miss; `copied` keeps the invariant cheap to uphold
@@ -3806,11 +3860,14 @@ mod tests {
             "# @local\n\
              VERSION=$(git rev-parse --short HEAD)\n\
              # @name build\n\
-             # @export VERSION\n",
+             # @export VERSION\n\
+             # @local\n\
+             echo done\n",
         )?;
-        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps.len(), 2);
         let export = &as_local(&plan.steps[0])?.export;
         assert_eq!(export, &vec![ExportVar { name: "VERSION".to_string(), public: false }]);
+        assert_eq!(plan.steps[1].name(), Some("build"), "the name still binds to the next block");
         Ok(())
     }
 
@@ -3888,6 +3945,20 @@ mod tests {
             parse_script("# @remote web\necho hi\n# @export X\n"),
             Err(ParseError::ExportNotAfterLocal { .. })
         ));
+    }
+
+    #[test]
+    fn dangling_block_metadata_at_eof_is_rejected() {
+        // Metadata binds to the next block. A file that ends with only
+        // metadata (the block was deleted or commented out) used to parse and
+        // silently ignore it.
+        for script in ["# @name deploy\n", "# @only_if test -f /x\n", "# @timeout 30\n"] {
+            let err = parse_script(script).expect_err("dangling metadata must fail");
+            assert!(
+                err.to_string().contains("has no following block"),
+                "unexpected error for `{script}`: {err}"
+            );
+        }
     }
 
     #[test]
@@ -4027,6 +4098,53 @@ mod tests {
     }
 
     #[test]
+    fn secrets_records_the_first_step_it_applies_to() -> Result<(), String> {
+        // `@secrets` injects into subsequent blocks only. The step index is
+        // recorded after the preceding block is flushed.
+        let plan = parse(
+            "# @local\n\
+             echo before\n\
+             # @secrets s.env.age\n\
+             # @local\n\
+             echo after\n",
+        )?;
+        assert_eq!(plan.secrets().len(), 1);
+        assert_eq!(plan.secret_steps(), &[2]);
+        Ok(())
+    }
+
+    #[test]
+    fn secrets_prevent_a_copy_from_merging_across_the_directive() -> Result<(), String> {
+        // A copy after `@secrets` must not be appended to a copy before it:
+        // the merged step would keep the earlier step number and never see
+        // the secret layer.
+        let plan = parse("# @copy a -> b @web\n# @secrets s.age\n# @copy c -> d @web\n")?;
+        assert_eq!(plan.steps.len(), 2);
+        assert_eq!(plan.secret_steps(), &[2]);
+
+        // Copies created after the barrier may still merge with each other.
+        let plan = parse(
+            "# @copy a -> b @web\n\
+             # @secrets s.age\n\
+             # @copy c -> d @web\n\
+             # @copy e -> f @web\n",
+        )?;
+        assert_eq!(plan.steps.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn secrets_prevent_asserts_from_merging_across_the_directive() -> Result<(), String> {
+        let plan = parse("# @assert foo @web\n# @secrets s.age\n# @assert bar @web\n")?;
+        assert_eq!(plan.steps.len(), 2, "an assert before the secret must stay separate");
+
+        // Without an intervening declaration the existing merge rule remains.
+        let plan = parse("# @assert foo @web\n# @assert bar @web\n")?;
+        assert_eq!(plan.steps.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn secrets_flush_pending_block_like_env() -> Result<(), String> {
         let plan = parse("# @local\necho before\n# @secrets s.age\n# @local\necho after\n")?;
         assert_eq!(plan.steps.len(), 2);
@@ -4071,6 +4189,21 @@ mod tests {
         )?;
         assert_eq!(plan.steps.len(), 2);
         assert_eq!(plan.steps[1].target_text(), Some("web1"));
+        Ok(())
+    }
+
+    #[test]
+    fn arithmetic_left_shift_does_not_swallow_the_rest_of_the_plan() -> Result<(), String> {
+        // `<<` inside `$(( … ))` is a left shift. Treating it as a heredoc
+        // opener made this valid script fail with "unterminated here-document".
+        let plan = parse(
+            "# @local\n\
+             val=$(( 1 << 4 ))\n\
+             echo \"$val\"\n\
+             # @remote web\n\
+             echo remote\n",
+        )?;
+        assert_eq!(plan.steps.len(), 2);
         Ok(())
     }
 
@@ -4638,6 +4771,37 @@ mod tests {
         };
         assert_eq!(method.as_deref(), Some("POST"));
         assert_eq!(headers, &vec!["Content-Type:application/json".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_health_check_accepts_inline_flag_values() -> Result<(), String> {
+        let plan = parse(
+            "# @server api api\n\
+             # @assert health http://x/ @api --expect=200,204 --method=post\n",
+        )?;
+        let step = as_assert(&plan.steps[0])?;
+        let Assertion::Health { expect, method, .. } = &step.checks[0] else {
+            return Err("not a health check".to_string());
+        };
+        assert_eq!(expect, &vec!["200".to_string(), "204".to_string()]);
+        assert_eq!(method.as_deref(), Some("POST"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_body_that_is_a_literal_json_string_keeps_its_quotes() -> Result<(), String> {
+        // The directive tokenizer removes one layer of quoting. Stripping a
+        // second layer turned a JSON string body (`"hello"`) into `hello`.
+        let plan = parse(
+            "# @server api api\n\
+             # @assert health http://x/ @api --method POST --body '\"hello\"'\n",
+        )?;
+        let step = as_assert(&plan.steps[0])?;
+        let Assertion::Health { body, .. } = &step.checks[0] else {
+            return Err("not a health check".to_string());
+        };
+        assert_eq!(body.as_deref(), Some("\"hello\""));
         Ok(())
     }
 

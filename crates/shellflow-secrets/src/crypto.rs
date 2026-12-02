@@ -5,11 +5,16 @@
 //! encrypted file. Re-encryption (`secret edit`) therefore takes the
 //! recipients explicitly (`-r age1…` and/or `--recipients-dir`).
 
-use std::io;
-
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::SecretsError;
+
+/// The buffer size for one encrypted/decrypted chunk.
+///
+/// `std::io::copy` uses its own stack buffer that is never scrubbed; copying
+/// through an explicit `Zeroizing` buffer keeps plaintext fragments out of
+/// memory the process no longer owns.
+const COPY_CHUNK: usize = 8 * 1024;
 
 /// Encrypt `plain` to every recipient, returning the age file bytes.
 ///
@@ -31,7 +36,17 @@ pub fn encrypt_bytes(
     let mut out = Vec::with_capacity(plain.len() + 256);
     let mut writer =
         encryptor.wrap_output(&mut out).map_err(|err| SecretsError::Encrypt(err.to_string()))?;
-    io::copy(&mut &plain[..], &mut writer).map_err(|err| SecretsError::Encrypt(err.to_string()))?;
+    let mut buffer = Zeroizing::new([0_u8; COPY_CHUNK]);
+    let mut input = plain;
+    loop {
+        let read = std::io::Read::read(&mut input, &mut buffer[..])
+            .map_err(|err| SecretsError::Encrypt(err.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        std::io::Write::write_all(&mut writer, &buffer[..read])
+            .map_err(|err| SecretsError::Encrypt(err.to_string()))?;
+    }
     writer.finish().map_err(|err| SecretsError::Encrypt(err.to_string()))?;
     Ok(out)
 }
@@ -69,7 +84,15 @@ pub fn decrypt_bytes_with(
         .map_err(|err| SecretsError::Decrypt(err.to_string()))?;
 
     let mut plain = Zeroizing::new(Vec::with_capacity(cipher.len()));
-    io::copy(&mut reader, &mut *plain).map_err(|err| SecretsError::Decrypt(err.to_string()))?;
+    let mut buffer = Zeroizing::new([0_u8; COPY_CHUNK]);
+    loop {
+        let read = std::io::Read::read(&mut reader, &mut buffer[..])
+            .map_err(|err| SecretsError::Decrypt(err.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        plain.extend_from_slice(&buffer[..read]);
+    }
     Ok(plain)
 }
 

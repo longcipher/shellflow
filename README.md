@@ -366,7 +366,8 @@ shellflow service status --all           the fleet view: every service of
 ```
 
 Exit codes: `0` success · `1` plan/parse/config error · `2` CLI usage · `3`
-transport/setup failure · `4` script execution failure · `130` interrupted.
+transport/setup failure · `4` script execution failure · `5` timeout (safe to
+retry) · `130` interrupted.
 
 ## Complete secrets workflow
 

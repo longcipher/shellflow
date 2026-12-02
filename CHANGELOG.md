@@ -4,6 +4,35 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **The Muxy pin is `edcdd7920080a1dc57cecced4cbb508723e26aec`.** The 0.5.4
+  entry records the `f522821…` revision that release shipped; `Cargo.toml`,
+  `Cargo.lock`, and the adapter now use the newer `edcdd79…` revision.
+
+### Fixed
+
+- **`@secrets` no longer reaches blocks declared above it.** The values were
+  decrypted once and inserted into run state before step 1, so a local build
+  step written above the directive inherited production credentials. The plan
+  now records the 1-based step number alongside each `@secrets` entry.
+- **A single-quote secret is masked in a rendered export or `bash -x` trace.**
+  `render_env` escapes `'` as `'\''`; the mask set now registers that spelling
+  too.
+- **A multi-line secret is masked line by line.** The newline inside the value
+  is skipped when matching a continuation, and long lines are registered as
+  masks, so a PEM key printed across lines no longer leaks after its first line.
+- **Two secrets sharing a short prefix are both tracked** across a line break.
+- **IPv6 literals use the plain `ssh host` spelling** (`deploy@2001:db8::1`),
+  while `rsync`/`scp` keep the bracketed form.
+- **`<<` inside `$(( … ))` is a shift, not a here-document**, and `#` after `=`
+  is part of an assignment word rather than a comment.
+- **The muxy line assembler no longer echoes the marker or earlier lines** when
+  a non-scrolling append leaves no suffix/prefix overlap, and gap paging keeps
+  fetching until it reaches the wanted history index.
+
 ## [0.5.4] — 2026-11-12
 
 ### Fixed

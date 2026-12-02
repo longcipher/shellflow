@@ -117,17 +117,83 @@ pub fn render_env(entries: &[(String, String)]) -> Result<String, RenderEnvError
 /// on every host, whatever order the `@secrets` entries arrived in.
 #[must_use]
 pub fn prepare_masks(secrets: &[String]) -> Vec<String> {
-    let mut ordered: Vec<&str> =
-        secrets.iter().filter(|s| !s.is_empty()).map(String::as_str).collect();
+    prepare_masks_with_min(secrets, MIN_LINE_MASK)
+}
+
+/// Like [`prepare_masks`], but a line taken from a multi-line value is only
+/// added to the global mask set when it is at least `min_line_len` bytes.
+///
+/// Callers that already classify whole values with a configured threshold
+/// should pass the same threshold here. When no threshold is available, use
+/// [`prepare_masks`], which applies a conservative byte floor; shorter lines
+/// stay covered by the stateful cross-line matcher.
+#[must_use]
+pub fn prepare_masks_with_min(secrets: &[String], min_line_len: usize) -> Vec<String> {
+    let min_line_len = min_line_len.max(MIN_PREFIX_REDACT);
+    let mut ordered: Vec<String> = Vec::new();
+    for secret in secrets.iter().filter(|s| !s.is_empty()) {
+        ordered.push(secret.clone());
+        // A payload preview renders `shell_quote_single(value)`, so a value
+        // containing `'` appears as `a'\''b` rather than `a'b`. Registering
+        // the escaped spelling is what stops that preview (and a `bash -x`
+        // trace, which uses the same quoting) from printing the value in the
+        // clear.
+        let escaped = quote_escape(secret);
+        if escaped != *secret {
+            ordered.push(escaped);
+        }
+        // A multi-line value (`export` can capture a PEM key) is never matched
+        // whole against one output line. Register each long line separately so
+        // a pager, a logger prefix, or a table renderer cannot leave a line in
+        // the clear; the stateful masker handles shorter lines. A global mask
+        // for a short common word would shred unrelated output.
+        if secret.contains('\n') {
+            for line in secret.split('\n') {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                if line.len() >= min_line_len {
+                    ordered.push(line.to_string());
+                    let escaped = quote_escape(line);
+                    if escaped != line {
+                        ordered.push(escaped);
+                    }
+                }
+            }
+        }
+    }
     ordered.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     ordered.dedup();
-    ordered.into_iter().map(ToOwned::to_owned).collect()
+    ordered
+}
+
+/// The interior of [`shell_quote_single`]'s rendering of `value`.
+///
+/// `shell_quote_single` wraps the value in single quotes and emits a literal
+/// `'` as `'\''`; the mask set needs the unwrapped spelling so it matches the
+/// text between the quotes.
+fn quote_escape(value: &str) -> String {
+    value.replace('\'', "'\\''")
+}
+
+/// Expand the short-value mask set with the single-quote-escaped spelling of
+/// each value, for the same reason as [`prepare_masks`].
+fn expand_shorts(shorts: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(shorts.len());
+    for (key, value) in shorts {
+        let escaped = quote_escape(&value);
+        let needs_escaped = escaped != value;
+        out.push((key.clone(), value));
+        if needs_escaped {
+            out.push((key, escaped));
+        }
+    }
+    out
 }
 
 /// Redact every occurrence of the known secrets in `line` with [`MASK`].
 ///
-/// `masks` **must** come from [`prepare_masks`] (longest-first, de-duplicated);
-/// an arbitrary slice does not satisfy that ordering.
+/// `masks` **must** come from [`prepare_masks`] or
+/// [`prepare_masks_with_min`] (longest-first, de-duplicated); an arbitrary
+/// slice does not satisfy that ordering.
 #[must_use]
 pub fn mask_line<S: AsRef<str>>(line: &str, masks: &[S]) -> String {
     if masks.is_empty() {
@@ -237,6 +303,15 @@ fn replace_keyed(line: &str, key: &str, suffix: &str) -> String {
 /// appears either way — only a fragment of at most three characters can.
 const MIN_PREFIX_REDACT: usize = 4;
 
+/// Minimum byte length of a whole line taken from a multi-line secret before
+/// that line becomes a **global** mask when no caller threshold is available.
+///
+/// The stateful masker handles a short line that is a bare continuation; a
+/// global mask is only safe when the line is long enough not to be an ordinary
+/// word. Four bytes (`true`, `user`, `null`) is far too aggressive for a
+/// multi-line JSON/credential value; 16 still covers PEM and SSH key lines.
+const MIN_LINE_MASK: usize = 16;
+
 /// Byte offsets of the proper prefixes of `s`, longest first.
 ///
 /// Each offset is the byte length of the prefix made of the first *k*
@@ -332,11 +407,13 @@ impl SecretMasker {
     /// Create a masker for the given values.
     ///
     /// `masks` holds the values at or above the masking threshold (longest
-    /// first, de-duplicated — see [`prepare_masks`]); `shorts` holds the
-    /// `(key, value)` pairs below it.
+    /// first, de-duplicated — see [`prepare_masks`] or
+    /// [`prepare_masks_with_min`]); `shorts` holds the `(key, value)` pairs
+    /// below it.
     #[must_use]
     pub fn new(masks: Arc<Vec<String>>, shorts: Arc<Vec<(String, String)>>) -> Self {
         let boundaries = Arc::new(masks.iter().map(|s| prefix_boundaries(s)).collect());
+        let shorts = Arc::new(expand_shorts(shorts.as_ref().clone()));
         Self { masks, boundaries, shorts, keyed: Arc::new(Vec::new()), pending: Vec::new() }
     }
 
@@ -347,7 +424,7 @@ impl SecretMasker {
     /// secret rendered in the clear.
     #[must_use]
     pub fn with_keyed(mut self, keyed: Arc<Vec<(String, String)>>) -> Self {
-        self.keyed = keyed;
+        self.keyed = Arc::new(expand_shorts(keyed.as_ref().clone()));
         self
     }
 
@@ -385,9 +462,23 @@ impl SecretMasker {
         // 1. A value whose prefix ended on an earlier line continues here.
         let mut kept: Vec<(String, usize)> = Vec::new();
         if line.is_empty() {
-            // An empty line carries no bytes, so it cannot continue or break
-            // a value: keep every pending prefix for the next non-empty line.
-            kept = std::mem::take(&mut self.pending);
+            // A blank output line can only continue a value when the value
+            // itself has a newline at this point (`@export` may capture a PEM
+            // key or another multi-line credential). Consume that newline and
+            // keep the rest pending; a blank line that does not line up with
+            // the value breaks it like any other mismatch.
+            for (secret, consumed) in std::mem::take(&mut self.pending) {
+                let Some(rest) = secret.get(consumed..) else {
+                    continue;
+                };
+                let Some(rest) = trailing_newline(rest) else {
+                    continue;
+                };
+                if !rest.is_empty() {
+                    let advanced = secret.len() - rest.len();
+                    kept.push((secret, advanced));
+                }
+            }
             self.pending = kept;
             // Still run the narrow rules so `KEY=` on an empty line stays
             // consistent (a no-op today, but explicit).
@@ -402,13 +493,20 @@ impl SecretMasker {
             let Some(rest) = secret.get(consumed..) else {
                 continue;
             };
+            // The line reader strips the newline that separated the two
+            // output lines. When that newline belongs to the secret itself
+            // (`@export` can capture a multi-line value), skip it before the
+            // comparison; otherwise `rest.starts_with(line)` can never match
+            // and every line after the first leaks in the clear.
+            let rest = trailing_newline(rest).unwrap_or(rest);
             if rest.is_empty() {
                 continue;
             }
-            if !line.is_empty() && rest.starts_with(line) {
+            let base = secret.len() - rest.len();
+            if rest.starts_with(line) {
                 // The whole line continues the value.
                 ranges.push((0, line.len()));
-                let consumed = consumed + line.len();
+                let consumed = base + line.len();
                 // Only a *partial* value is worth remembering: once the whole
                 // value has been seen, there is nothing left to continue.
                 if secret.get(consumed..).is_some_and(|remainder| !remainder.is_empty()) {
@@ -427,7 +525,7 @@ impl SecretMasker {
         ranges.extend(self.occurrences(line));
 
         // 3. A value that starts at the tail of this line.
-        if let Some((prefix_len, secret)) = self.tail_prefix(line) {
+        for (prefix_len, secret) in self.tail_prefixes(line) {
             let start = line.len() - prefix_len;
             if prefix_len >= MIN_PREFIX_REDACT {
                 ranges.push((start, prefix_len));
@@ -437,6 +535,13 @@ impl SecretMasker {
             // keeps the complete value out of the output. It is tracked
             // unconditionally, so a prefix that another range already
             // covers cannot smuggle its continuation through unredacted.
+            //
+            // Two secrets can share the same short prefix (`ab111…` and
+            // `ab222…`). Keeping only the longest match would let the other
+            // value's continuation through, so every distinct value gets a
+            // candidate. The tail occurrence of a value supersedes an earlier
+            // pending one for the same value: only the tail can continue.
+            self.pending.retain(|(pending, _)| pending != &secret);
             self.pending.push((secret, prefix_len));
         }
 
@@ -469,15 +574,18 @@ impl SecretMasker {
         ranges
     }
 
-    /// The longest suffix of `line` that is a proper prefix of a long value.
+    /// Every long value whose proper prefix is a suffix of `line`.
     ///
-    /// Returns the byte length of the prefix and the value it belongs to.
-    fn tail_prefix(&self, line: &str) -> Option<(usize, String)> {
+    /// One candidate per value (its longest matching prefix). Returning every
+    /// candidate — not just the globally longest one — matters when two
+    /// secrets share a short prefix: the line ends with the prefix of both,
+    /// and either value may be the one that continues on the next line.
+    fn tail_prefixes(&self, line: &str) -> Vec<(usize, String)> {
         if line.is_empty() {
-            return None;
+            return Vec::new();
         }
         let bytes = line.as_bytes();
-        let mut best: Option<(usize, usize)> = None;
+        let mut out = Vec::new();
         for (idx, secret) in self.masks.iter().enumerate() {
             let secret_bytes = secret.as_bytes();
             for &boundary in &self.boundaries[idx] {
@@ -490,15 +598,23 @@ impl SecretMasker {
                     continue;
                 }
                 if bytes.ends_with(&secret_bytes[..boundary]) {
-                    if best.is_none_or(|(best_len, _)| boundary > best_len) {
-                        best = Some((boundary, idx));
-                    }
+                    out.push((boundary, secret.clone()));
                     break;
                 }
             }
         }
-        best.map(|(len, idx)| (len, self.masks[idx].clone()))
+        out
     }
+}
+
+/// The rest of `text` after one leading line ending, when it starts with one.
+///
+/// The stream reader hands over lines without their terminating newline, so a
+/// value that itself spans lines has to have that separator skipped before
+/// the next line is compared against it. A lone `\r` is a carriage return, not
+/// a line ending, and is left alone.
+fn trailing_newline(text: &str) -> Option<&str> {
+    text.strip_prefix("\r\n").or_else(|| text.strip_prefix('\n'))
 }
 
 #[cfg(test)]
@@ -733,6 +849,78 @@ mod tests {
         assert!(!first.contains("supersecret_to"), "prefix leaked: {first}");
         assert!(!second.contains("ken"), "suffix leaked: {second}");
         assert!(!format!("{first}{second}").contains("supersecret_token"));
+    }
+
+    #[test]
+    fn secret_masker_redacts_a_multiline_secret_line_by_line() {
+        // `@export` captures shell values verbatim, and a value may be a PEM
+        // key: the newline is part of the value, but the line reader strips
+        // it. Before the separator was accounted for, every line after the
+        // first was printed in the clear.
+        let secret = "-----BEGIN KEY-----\nMIIEowIBAAKCAQEA\n-----END KEY-----";
+        let mut masker = masker(&[secret]);
+        let rendered: Vec<String> = secret
+            .lines()
+            .map(|line| format!("token={line}"))
+            .map(|line| masker.redact_line(&line))
+            .collect();
+        for line in &rendered {
+            assert!(!line.contains("MIIEowIBAAKCAQEA"), "middle line leaked: {line}");
+            assert!(!line.contains("BEGIN KEY"), "first line leaked: {line}");
+            assert!(!line.contains("END KEY"), "last line leaked: {line}");
+        }
+    }
+
+    #[test]
+    fn secret_masker_handles_a_blank_line_inside_a_multiline_secret() {
+        let secret = "first\n\nthird";
+        let mut masker = masker(&[secret]);
+        assert_eq!(masker.redact_line("first"), "***");
+        assert_eq!(masker.redact_line(""), "");
+        assert_eq!(masker.redact_line("third"), "***");
+    }
+
+    #[test]
+    fn a_short_line_inside_a_multiline_secret_is_not_a_global_mask() {
+        // A line such as `true` inside a multi-line credential must not
+        // rewrite every occurrence of that word in unrelated output. The
+        // stateful path still covers it when it is a bare continuation.
+        let masks = prepare_masks(&["true\nMIIEowIBAAKCAQEA".to_string()]);
+        assert!(!masks.iter().any(|mask| mask == "true"));
+        assert!(masks.iter().any(|mask| mask == "MIIEowIBAAKCAQEA"));
+        assert_eq!(mask_line("true and false", &masks), "true and false");
+        assert!(mask_line("token=MIIEowIBAAKCAQEA", &masks).contains(MASK));
+    }
+
+    #[test]
+    fn two_secrets_sharing_a_short_prefix_are_both_tracked() {
+        // `token=ab` is too short to redact in place, and both values start
+        // with it. Keeping only one candidate let the other continuation
+        // through (`222222` below), reassembling the second secret.
+        let mut masker = masker(&["ab111111", "ab222222"]);
+        assert_eq!(masker.redact_line("token=ab"), "token=ab");
+        assert_eq!(masker.redact_line("222222"), "***");
+    }
+
+    #[test]
+    fn a_single_quote_secret_is_masked_in_a_rendered_export() {
+        // `render_env` quotes a literal `'` as `'\''`, so the rendered header
+        // does not contain the raw value. A preview or `bash -x` trace must
+        // still redact the escaped spelling.
+        let secret = "p@ss'word";
+        let rendered = render_env(&[("DB_PASS".to_string(), secret.to_string())])
+            .expect("a valid identifier renders");
+        let mut masker = masker(&[secret]);
+        for line in rendered.lines() {
+            let masked = masker.redact_line(line);
+            assert!(!masked.contains("p@ss"), "escaped secret leaked: {masked}");
+            assert!(!masked.contains("word"), "escaped secret tail leaked: {masked}");
+            assert!(masked.contains(MASK), "the value must be redacted: {masked}");
+        }
+        // The stateless path (notes, previews of a single string) agrees.
+        let text = masker.redact_text(&rendered);
+        assert!(!text.contains("p@ss"), "stateless redaction leaked: {text}");
+        assert_eq!(masker.redact_text("export DB_PASS='p@ss'\\''word';"), "export DB_PASS='***';");
     }
 
     #[test]
